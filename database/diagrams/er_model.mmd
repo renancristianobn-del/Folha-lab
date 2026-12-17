@@ -1,0 +1,107 @@
+erDiagram
+    users ||--o{ plant_analyses : "cria"
+    plant_analyses ||--o{ plant_images : "contem"
+    plant_analyses ||--o{ plant_identifications : "gera"
+    botanical_species ||--o{ plant_identifications : "classifica"
+    plant_analyses ||--o| health_diagnostics : "possui"
+    plant_analyses ||--o| environmental_assessments : "possui"
+    plant_analyses ||--o{ ai_provider_logs : "registra"
+
+    users {
+        uuid id PK
+        varchar email UK
+        varchar password_hash
+        varchar full_name
+        varchar role
+        boolean is_active
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    botanical_species {
+        uuid id PK
+        varchar scientific_name UK
+        varchar common_name
+        varchar family
+        varchar genus
+        bigint gbif_taxon_key UK
+        jsonb care_profile
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    plant_analyses {
+        uuid id PK
+        uuid user_id FK
+        varchar status
+        text user_notes
+        varchar location_context
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    plant_images {
+        uuid id PK
+        uuid analysis_id FK
+        varchar image_role
+        varchar storage_key
+        varchar mime_type
+        integer file_size_bytes
+        integer width_px
+        integer height_px
+        char sha256_hash
+        timestamptz created_at
+    }
+
+    plant_identifications {
+        uuid id PK
+        uuid analysis_id FK
+        uuid species_id FK
+        varchar source_provider
+        numeric confidence_score
+        boolean is_primary
+        jsonb raw_candidates
+        timestamptz created_at
+    }
+
+    health_diagnostics {
+        uuid id PK
+        uuid analysis_id FK
+        varchar overall_condition
+        varchar hydration_signal
+        jsonb visual_observations
+        jsonb suspected_issues
+        jsonb care_recommendations
+        numeric confidence_score
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    environmental_assessments {
+        uuid id PK
+        uuid analysis_id FK
+        varchar apparent_light_level
+        varchar apparent_soil_texture
+        varchar apparent_compaction
+        varchar apparent_drainage
+        boolean physical_measurement_recommended
+        jsonb visual_observations
+        jsonb recommendations
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    ai_provider_logs {
+        uuid id PK
+        uuid analysis_id FK
+        varchar provider_name
+        varchar model_name
+        varchar task_type
+        varchar status
+        boolean used_fallback
+        integer latency_ms
+        integer input_tokens
+        integer output_tokens
+        varchar error_code
+        timestamptz created_at
+    }

@@ -1,0 +1,1 @@
+"""FolhaLab backend application package."""
