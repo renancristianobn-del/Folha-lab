@@ -1,86 +1,68 @@
 # Especificação da API — FolhaLab
 
-A API do FolhaLab é construída em **Python + FastAPI + Pydantic v2**, versionada via prefixo `/api/v1` e documentada automaticamente via OpenAPI em `/docs` (Swagger UI) e `/redoc`.
+A API do FolhaLab é construída em **Python 3.11 + FastAPI + Pydantic v2**, versionada em `/api/v1` e documentada automaticamente em `/docs` (Swagger UI) e `/redoc`.
 
 ---
 
-## 1. Convenções Gerais
+## 1. Convenções e Segurança de Sessão
 
 - **Base URL local:** `http://localhost:8000`
 - **Prefixo versionado:** `/api/v1`
-- **Formato:** `application/json` (UTF-8)
-- **Datas e horários:** ISO 8601 em UTC (`TIMESTAMPTZ` no PostgreSQL)
-- **Identificadores:** UUID v4 para recursos de domínio
-- **Segurança:** nunca retornar senhas, hashes, tokens secretos ou strings de conexão em respostas ou erros.
+- **Autenticação:** cookies `HttpOnly` (`folhalab_access_token` e `folhalab_refresh_token`) com `SameSite=Lax` e `Secure` automático em staging/produção. O cabeçalho `Authorization: Bearer <access_token>` também é aceito para clientes de API.
+- **Revogação imediata:** toda requisição autenticada valida tanto a assinatura/expiração do JWT quanto a vigência da sessão (`sid`) em `user_sessions` no PostgreSQL.
+- **Isolamento de dados:** recursos vinculados a usuário (como `/api/v1/analyses/*`) filtram explicitamente por `user_id = :current_user_id` em SQL parametrizado.
 
 ---
 
-## 2. Endpoints Disponíveis na Fase 1 (Fundação)
+## 2. Endpoints de Saúde (Fase 1)
 
-### `GET /`
-Retorna metadados básicos do serviço.
-
-**Resposta `200 OK`:**
-```json
-{
-  "name": "FolhaLab API",
-  "slogan": "Entenda sua planta. Cuide melhor.",
-  "version": "0.1.0",
-  "environment": "development",
-  "phase": "Phase 1 - Foundation",
-  "docs_url": "/docs"
-}
-```
-
-### `GET /api/v1/health`
-Liveness check da aplicação (não depende de conexão com o banco).
-
-**Resposta `200 OK`:**
-```json
-{
-  "status": "ok",
-  "service": "FolhaLab API",
-  "version": "0.1.0",
-  "environment": "development",
-  "database_target": "local",
-  "timestamp": "2026-12-17T14:30:00Z"
-}
-```
-
-### `GET /api/v1/health/db`
-Readiness check que executa a consulta SQL explícita `SELECT current_database(), version(), NOW()` contra o PostgreSQL ativo (`local` ou `neon`).
-
-**Resposta `200 OK` (PostgreSQL acessível):**
-```json
-{
-  "status": "ok",
-  "database_target": "local",
-  "database_name": "folhalab_dev",
-  "postgres_version": "PostgreSQL 16.4 ...",
-  "server_time": "2026-12-17T14:30:00.123456+00:00",
-  "detail": null
-}
-```
-
-**Resposta `503 Service Unavailable` (PostgreSQL indisponível):**
-```json
-{
-  "status": "unavailable",
-  "database_target": "local",
-  "database_name": null,
-  "postgres_version": null,
-  "server_time": null,
-  "detail": "Database connection failed (OperationalError)."
-}
-```
+| Método | Rota | Acesso | Descrição |
+| --- | --- | --- | --- |
+| `GET` | `/` | Público | Metadados básicos do serviço. |
+| `GET` | `/api/v1/health` | Público | Liveness check da API. |
+| `GET` | `/api/v1/health/db` | Público | Readiness check executando `SELECT current_database(), version(), NOW()` no PostgreSQL ativo (`neon` ou `local`). |
 
 ---
 
-## 3. Endpoints Planejados para Fases Futuras
+## 3. Endpoints de Autenticação Própria (Fase 2)
 
-| Fase | Prefixo | Responsabilidade |
-| --- | --- | --- |
-| Fase 2 | `/api/v1/auth/*` | Cadastro, login, logout, refresh de sessão, perfil autenticado (Argon2). |
-| Fase 3 | `/api/v1/analyses/*` | Criação de análise, upload validado de imagens, identificação botânica (Pl@ntNet + GBIF). |
-| Fase 4 | `/api/v1/analyses/{id}/diagnosis` | Diagnóstico visual multimodal (Gemini + fallback Grok) e avaliação ambiental. |
-| Fase 4 | `/api/v1/species/*` | Consulta ao catálogo taxonômico `botanical_species` (busca com `pg_trgm`). |
+| Método | Rota | Acesso | Status Principais | Descrição |
+| --- | --- | --- | --- | --- |
+| `POST` | `/api/v1/auth/register` | Público | `201`, `409`, `422` | Cadastra usuário com hash **Argon2id**, valida força da senha, cria sessão em `user_sessions` e define cookies `HttpOnly`. |
+| `POST` | `/api/v1/auth/login` | Público | `200`, `401`, `429` | Valida credenciais com Argon2id, aplica proteção contra força bruta (`429` + `Retry-After`), abre sessão e define cookies `HttpOnly`. |
+| `POST` | `/api/v1/auth/refresh` | Cookie Refresh | `200`, `401` | Valida `folhalab_refresh_token` contra hash SHA-256 no PostgreSQL, rotaciona o refresh token atomicamente e emite novos cookies `HttpOnly`. |
+| `POST` | `/api/v1/auth/logout` | Sessão/Público | `200` | Revoga a sessão atual (`revoked_at = NOW()`) no PostgreSQL e limpa os cookies `HttpOnly`. |
+| `GET` | `/api/v1/auth/me` | Autenticado | `200`, `401` | Retorna o perfil público do usuário autenticado (sem `password_hash`). |
+| `GET` | `/api/v1/auth/sessions` | Autenticado | `200`, `401` | Lista sessões ativas (não revogadas e não expiradas) do usuário autenticado. |
+
+### Exemplo de Cadastro (`POST /api/v1/auth/register`)
+```json
+{
+  "name": "Ana Botânica",
+  "email": "ana@exemplo.com",
+  "password": "SenhaForte123"
+}
+```
+
+### Recuperação de senha
+Não há infraestrutura SMTP/e-mail configurada na Fase 2; portanto, nenhum endpoint fictício de recuperação de senha foi criado. O fluxo com tokens temporários de uso único será adicionado quando o provedor transacional de e-mail for integrado.
+
+---
+
+## 4. Endpoints Protegidos de Análises, Upload e Identificação Botânica (Fase 3)
+
+| Método | Rota | Acesso | Status | Descrição |
+| --- | --- | --- | --- | --- |
+| `GET` | `/api/v1/analyses/stats` | Autenticado | `200`, `401` | Retorna indicadores reais agregados em SQL para a conta autenticada (`total_analyses`, `identified_species_count`, `recent_analyses_7d`, `conclusive_analyses_count`). |
+| `POST` | `/api/v1/analyses/upload` | Autenticado + CSRF | `201`, `401`, `403`, `413`, `422` | Recebe fotografia (`multipart/form-data`: `file` + `image_type`), valida tamanho, magic bytes e decodificação Pillow, remove metadados EXIF, grava no storage desacoplado, executa Pl@ntNet + GBIF + triagem visual estruturada e persiste em PostgreSQL. |
+| `POST` | `/api/v1/analyses` | Autenticado + CSRF | `201`, `401`, `403` | Cria registro inicial de `plant_analyses` (`status = 'pending'`) vinculado exclusivamente ao usuário autenticado. |
+| `GET` | `/api/v1/analyses` | Autenticado | `200`, `401` | Lista análises paginadas (`limit`, `offset`) pertencentes apenas ao usuário autenticado com miniatura, espécie, família e total. |
+| `GET` | `/api/v1/analyses/{analysis_id}` | Autenticado | `200`, `401`, `404` | Retorna relatório completo (imagens, espécie, alternativas, observações visuais, hipóteses, recomendações e limitações) apenas se pertencer ao usuário autenticado. |
+| `GET` | `/api/v1/analyses/{analysis_id}/images/{image_id}` | Autenticado | `200`, `401`, `404` | Entrega binário da fotografia normalizada validando estritamente que a análise pertence ao usuário autenticado. |
+
+---
+
+## 5. Próximos Endpoints (Evolução Futura)
+
+- **Diagnóstico Multimodal com IA:** integração Gemini (principal) + Grok (fallback) enriquecendo `health_diagnostics` e `environmental_assessments`.
+- **Storage S3 / R2:** provedor permanente plugável sobre `StorageBackend`.

@@ -1,21 +1,34 @@
 erDiagram
-    users ||--o{ plant_analyses : "cria"
+    users ||--o{ user_sessions : "autentica"
+    users ||--o{ plant_analyses : "realiza"
+    botanical_species ||--o{ plant_analyses : "especie_consolidada"
+    botanical_species ||--o{ plant_identifications : "candidata_identificada"
     plant_analyses ||--o{ plant_images : "contem"
     plant_analyses ||--o{ plant_identifications : "gera"
-    botanical_species ||--o{ plant_identifications : "classifica"
     plant_analyses ||--o| health_diagnostics : "possui"
     plant_analyses ||--o| environmental_assessments : "possui"
     plant_analyses ||--o{ ai_provider_logs : "registra"
 
     users {
         uuid id PK
+        varchar name
         varchar email UK
         varchar password_hash
-        varchar full_name
-        varchar role
         boolean is_active
         timestamptz created_at
         timestamptz updated_at
+    }
+
+    user_sessions {
+        uuid id PK
+        uuid user_id FK
+        char refresh_token_hash UK
+        varchar user_agent
+        varchar ip_address
+        timestamptz expires_at
+        timestamptz revoked_at
+        timestamptz created_at
+        timestamptz last_used_at
     }
 
     botanical_species {
@@ -24,8 +37,9 @@ erDiagram
         varchar common_name
         varchar family
         varchar genus
+        varchar taxonomic_rank
         bigint gbif_taxon_key UK
-        jsonb care_profile
+        varchar plantnet_reference
         timestamptz created_at
         timestamptz updated_at
     }
@@ -34,8 +48,8 @@ erDiagram
         uuid id PK
         uuid user_id FK
         varchar status
-        text user_notes
-        varchar location_context
+        uuid botanical_species_id FK
+        numeric confidence_score
         timestamptz created_at
         timestamptz updated_at
     }
@@ -43,65 +57,55 @@ erDiagram
     plant_images {
         uuid id PK
         uuid analysis_id FK
-        varchar image_role
-        varchar storage_key
+        varchar image_type
+        varchar storage_path
         varchar mime_type
-        integer file_size_bytes
-        integer width_px
-        integer height_px
-        char sha256_hash
+        integer file_size
         timestamptz created_at
     }
 
     plant_identifications {
         uuid id PK
         uuid analysis_id FK
-        uuid species_id FK
-        varchar source_provider
+        uuid botanical_species_id FK
+        varchar provider
         numeric confidence_score
-        boolean is_primary
-        jsonb raw_candidates
+        jsonb alternatives
+        jsonb raw_response
         timestamptz created_at
     }
 
     health_diagnostics {
         uuid id PK
         uuid analysis_id FK
-        varchar overall_condition
-        varchar hydration_signal
-        jsonb visual_observations
-        jsonb suspected_issues
-        jsonb care_recommendations
-        numeric confidence_score
+        varchar general_health
+        jsonb visible_symptoms
+        jsonb possible_diseases
+        jsonb water_stress_indicators
+        jsonb recommendations
+        varchar confidence_level
         timestamptz created_at
-        timestamptz updated_at
     }
 
     environmental_assessments {
         uuid id PK
         uuid analysis_id FK
-        varchar apparent_light_level
-        varchar apparent_soil_texture
-        varchar apparent_compaction
-        varchar apparent_drainage
-        boolean physical_measurement_recommended
-        jsonb visual_observations
-        jsonb recommendations
+        jsonb apparent_soil_characteristics
+        varchar lighting_assessment
+        varchar drainage_assessment
+        jsonb cultivation_recommendations
+        text limitations
         timestamptz created_at
-        timestamptz updated_at
     }
 
     ai_provider_logs {
         uuid id PK
         uuid analysis_id FK
-        varchar provider_name
-        varchar model_name
-        varchar task_type
+        varchar provider
+        varchar model
+        varchar operation
         varchar status
-        boolean used_fallback
         integer latency_ms
-        integer input_tokens
-        integer output_tokens
-        varchar error_code
+        varchar error_category
         timestamptz created_at
     }

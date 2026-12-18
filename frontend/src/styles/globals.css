@@ -2,12 +2,29 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --folha-forest-950: #0d2419;
+  --folha-forest-900: #143324;
+  --folha-forest-800: #1b4332;
+  --folha-forest-700: #2d6a4f;
+  --folha-leaf-600: #40916c;
+  --folha-leaf-500: #52b788;
+  --folha-sage-100: #e9f3ed;
+  --folha-canvas: #f8faf8;
+  --folha-surface: #ffffff;
+  --folha-graphite-900: #1f2421;
+  --folha-graphite-600: #525d56;
+  --folha-border: #dce4de;
+}
+
 @layer base {
   html {
     scroll-behavior: smooth;
   }
 
   body {
-    @apply bg-graphite-50 text-graphite-900 antialiased;
+    background-color: var(--folha-canvas);
+    color: var(--folha-graphite-900);
+    @apply antialiased;
   }
 }

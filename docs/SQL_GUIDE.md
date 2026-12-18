@@ -1,8 +1,6 @@
 # Guia Prático de SQL (PostgreSQL) — FolhaLab
 
-Este guia existe porque o **FolhaLab** é, além de uma plataforma open source de inteligência botânica, um laboratório prático de engenharia de dados, SQL padrão PostgreSQL e administração de bancos relacionais (local + Neon + DBeaver Community).
-
-> **Nota sobre a Fase 1:** Na Fase 1, a migration `0001_infra` cria a infraestrutura base (`pg_trgm` e `public.set_updated_at()`). Os exemplos abaixo utilizam o esquema relacional real do FolhaLab (as 8 entidades que serão criadas via migrations na Fase 2) e consultas de diagnóstico já executáveis na Fase 1 (`database/queries/01_health_and_diagnostics.sql`).
+Este guia documenta consultas SQL reais do **FolhaLab** executáveis diretamente sobre o schema implementado na **Fase 2** no **Neon PostgreSQL** ou no **PostgreSQL local** (via DBeaver Community ou `psql`).
 
 ---
 
@@ -10,93 +8,85 @@ Este guia existe porque o **FolhaLab** é, além de uma plataforma open source d
 
 1. [Constraints e Integridade Relacional](#1-constraints-e-integridade-relacional)
 2. [SELECT — Projeção, Filtros e Ordenação](#2-select--projeção-filtros-e-ordenação)
-3. [INSERT — Inserção Segura e UPSERT](#3-insert--inserção-segura-e-upsert)
-4. [UPDATE — Atualizações Controladas com RETURNING](#4-update--atualizações-controladas-com-returning)
-5. [DELETE — Exclusão e Integridade Referencial](#5-delete--exclusão-e-integridade-referencial)
-6. [JOIN — Combinando Entidades do FolhaLab](#6-join--combinando-entidades-do-folhalab)
-7. [GROUP BY e HAVING — Agregações Analíticas](#7-group-by-e-having--agregações-analíticas)
+3. [INSERT — Inserção Segura com RETURNING e UPSERT](#3-insert--inserção-segura-com-returning-e-upsert)
+4. [UPDATE — Atualizações Controladas e Trigger `updated_at`](#4-update--atualizações-controladas-e-trigger-updated_at)
+5. [DELETE — Exclusão e Propagação `ON DELETE`](#5-delete--exclusão-e-propagação-on-delete)
+6. [JOIN — Usuários, Análises, Espécies e Diagnósticos](#6-join--usuários-análises-espécies-e-diagnósticos)
+7. [GROUP BY e HAVING — Espécies e Diagnósticos](#7-group-by-e-having--espécies-e-diagnósticos)
 8. [Subqueries — Consultas Aninhadas e EXISTS](#8-subqueries--consultas-aninhadas-e-exists)
-9. [CTEs (WITH) — Consultas Legíveis em Etapas](#9-ctes-with--consultas-legíveis-em-etapas)
-10. [Window Functions — Rankings e Comparações Históricas](#10-window-functions--rankings-e-comparações-históricas)
-11. [Indexes — B-Tree, Compostos, Parciais e GIN](#11-indexes--b-tree-compostos-parciais-e-gin)
-12. [Views — Abstração de Relatórios Reutilizáveis](#12-views--abstração-de-relatórios-reutilizáveis)
-13. [Transactions — Atomicidade e Isolamento](#13-transactions--atomicidade-e-isolamento)
-14. [Otimização com EXPLAIN (ANALYZE, BUFFERS)](#14-otimização-com-explain-analyze-buffers)
+9. [CTEs (WITH) — Telemetria de Provedores de IA](#9-ctes-with--telemetria-de-provedores-de-ia)
+10. [Window Functions — Rankings e Evolução por Usuário](#10-window-functions--rankings-e-evolução-por-usuário)
+11. [Indexes — B-Tree, Compostos, Parciais e GIN (`pg_trgm`)](#11-indexes--b-tree-compostos-parciais-e-gin-pg_trgm)
+12. [Views — Relatórios Consolidados](#12-views--relatórios-consolidados)
+13. [Transactions — Atomicidade em Cadastro e Rotação de Sessão](#13-transactions--atomicidade-em-cadastro-e-rotação-de-sessão)
+14. [EXPLAIN (ANALYZE, BUFFERS) Real no Neon PostgreSQL 18.7](#14-explain-analyze-buffers-real-no-neon-postgresql-187)
 15. [Consultas Parametrizadas e Prevenção de SQL Injection](#15-consultas-parametrizadas-e-prevenção-de-sql-injection)
 
 ---
 
 ## 1. Constraints e Integridade Relacional
 
-No PostgreSQL, regras de integridade pertencem ao banco — não apenas ao código Python. Exemplo real da tabela `plant_identifications` (Fase 2):
+Exemplo real da tabela `users` criada na migration `0002_core_schema`:
 
 ```sql
-CREATE TABLE plant_identifications (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    analysis_id UUID NOT NULL
-        CONSTRAINT fk_plant_identifications_analysis_id_plant_analyses
-        REFERENCES plant_analyses(id) ON DELETE CASCADE,
-    species_id UUID NULL
-        CONSTRAINT fk_plant_identifications_species_id_botanical_species
-        REFERENCES botanical_species(id) ON DELETE RESTRICT,
-    source_provider VARCHAR(32) NOT NULL
-        CONSTRAINT ck_plant_identifications_provider
-        CHECK (source_provider IN ('plantnet', 'gbif', 'manual')),
-    confidence_score NUMERIC(5, 4) NOT NULL
-        CONSTRAINT ck_plant_identifications_confidence_range
-        CHECK (confidence_score >= 0.0000 AND confidence_score <= 1.0000),
-    is_primary BOOLEAN NOT NULL DEFAULT FALSE,
-    raw_candidates JSONB NOT NULL DEFAULT '[]'::jsonb,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+CREATE TABLE users (
+    id UUID NOT NULL DEFAULT gen_random_uuid(),
+    name VARCHAR(120) NOT NULL,
+    email VARCHAR(255) NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT pk_users PRIMARY KEY (id),
+    CONSTRAINT uq_users_email UNIQUE (email),
+    CONSTRAINT ck_users_name_min_length CHECK (char_length(trim(name)) >= 2),
+    CONSTRAINT ck_users_email_normalized CHECK (email = lower(trim(email)))
 );
 ```
 
-**Por que cada constraint existe?**
-- `PRIMARY KEY` com `UUID` + `gen_random_uuid()`: identifica cada registro sem expor contadores sequenciais.
-- `ON DELETE CASCADE` em `analysis_id`: apagar uma análise remove automaticamente suas identificações filhas.
-- `ON DELETE RESTRICT` em `species_id`: impede apagar uma espécie botânica do catálogo enquanto houver análises vinculadas.
-- `CHECK (confidence_score >= 0 AND confidence_score <= 1)`: impede pontuações inválidas diretamente na engine PostgreSQL.
-- `NUMERIC(5, 4)` em vez de `FLOAT`: evita imprecisões de ponto flutuante binário em pontuações de confiança.
+- `uq_users_email` + `ck_users_email_normalized` impedem duplicidade por diferença de maiúsculas/minúsculas ou espaços extras diretamente na engine PostgreSQL.
+- `plant_images` restringe `mime_type` (`image/jpeg`, `image/png`, `image/webp`) e `file_size` (`1` a `20 MiB`).
+- `health_diagnostics` e `environmental_assessments` usam `UNIQUE (analysis_id)` para garantir relação `1:0..1` com `plant_analyses`.
 
 ---
 
 ## 2. SELECT — Projeção, Filtros e Ordenação
 
-Sempre evite `SELECT *` em código de produção: projete apenas as colunas necessárias para reduzir I/O e tráfego de rede (especialmente relevante no Neon PostgreSQL).
-
+### Listar usuários (nunca projetar `password_hash`)
 ```sql
--- Diagnóstico imediato (executável já na Fase 1)
-SELECT
-    current_database() AS database_name,
-    version() AS postgres_version,
-    NOW() AS server_time;
-
--- Exemplo de domínio (Fase 2+): análises recentes concluídas de um usuário
-SELECT
-    id,
-    status,
-    location_context,
-    created_at
-FROM plant_analyses
-WHERE user_id = :user_id
-  AND status = 'completed'
+SELECT id, name, email, is_active, created_at, updated_at
+FROM users
 ORDER BY created_at DESC
-LIMIT 20 OFFSET 0;
+LIMIT 50;
+```
+
+### Consultar análises recentes (últimos 7 dias)
+```sql
+SELECT id, user_id, status, botanical_species_id, confidence_score, created_at
+FROM plant_analyses
+WHERE created_at >= NOW() - INTERVAL '7 days'
+ORDER BY created_at DESC;
 ```
 
 ---
 
-## 3. INSERT — Inserção Segura e UPSERT
+## 3. INSERT — Inserção Segura com RETURNING e UPSERT
 
-Use `RETURNING` para obter campos gerados pelo banco (`id`, `created_at`) sem fazer uma segunda consulta, e `ON CONFLICT` para inserções idempotentes no catálogo botânico.
-
+### Inserção de usuário (exatamente como executada em `user_repository.py`)
 ```sql
--- Inserir ou atualizar espécie taxonômica vinda do GBIF sem duplicar scientific_name
+INSERT INTO users (name, email, password_hash)
+VALUES (:name, :email, :password_hash)
+RETURNING id, name, email, password_hash, is_active, created_at, updated_at;
+```
+
+### UPSERT idempotente no catálogo `botanical_species`
+```sql
 INSERT INTO botanical_species (
     scientific_name,
     common_name,
     family,
     genus,
+    taxonomic_rank,
     gbif_taxon_key
 )
 VALUES (
@@ -104,6 +94,7 @@ VALUES (
     'Costela-de-adão',
     'Araceae',
     'Monstera',
+    'species',
     2868241
 )
 ON CONFLICT (scientific_name)
@@ -113,380 +104,261 @@ DO UPDATE SET
 RETURNING id, scientific_name, updated_at;
 ```
 
-> Observe que a trigger `public.set_updated_at()` (criada na migration `0001_infra`) atualizará `updated_at` automaticamente no `DO UPDATE`.
-
 ---
 
-## 4. UPDATE — Atualizações Controladas com RETURNING
-
-Sempre restrinja `UPDATE` com `WHERE` específico (incluindo `user_id` quando for recurso pertencente a um usuário para evitar IDOR).
+## 4. UPDATE — Atualizações Controladas e Trigger `updated_at`
 
 ```sql
-UPDATE plant_analyses
-SET
-    status = 'completed',
-    user_notes = :notes
-WHERE id = :analysis_id
+-- Revogar sessão específica garantindo posse pelo user_id
+UPDATE user_sessions
+SET revoked_at = NOW()
+WHERE id = :session_id
   AND user_id = :user_id
-  AND status = 'processing'
-RETURNING id, status, updated_at;
+  AND revoked_at IS NULL;
 ```
 
+Nas tabelas `users`, `botanical_species` e `plant_analyses`, a trigger `public.set_updated_at()` atualiza `updated_at = NOW()` automaticamente em qualquer `UPDATE`.
+
 ---
 
-## 5. DELETE — Exclusão e Integridade Referencial
+## 5. DELETE — Exclusão e Propagação `ON DELETE`
 
 ```sql
--- Remove uma análise pertencente ao usuário autenticado.
--- plant_images, plant_identifications, health_diagnostics e environmental_assessments
--- são removidos em cascata via ON DELETE CASCADE.
--- ai_provider_logs preserva o registro técnico definindo analysis_id = NULL (ON DELETE SET NULL).
 DELETE FROM plant_analyses
 WHERE id = :analysis_id
   AND user_id = :user_id
 RETURNING id;
 ```
 
+- Remove automaticamente registros dependentes em `plant_images`, `plant_identifications`, `health_diagnostics` e `environmental_assessments` (`ON DELETE CASCADE`).
+- Preserva métricas em `ai_provider_logs` definindo `analysis_id = NULL` (`ON DELETE SET NULL`).
+
 ---
 
-## 6. JOIN — Combinando Entidades do FolhaLab
+## 6. JOIN — Usuários, Análises, Espécies e Diagnósticos
 
-- `INNER JOIN`: exige correspondência em ambas as tabelas.
-- `LEFT JOIN`: preserva o registro da esquerda mesmo quando ainda não há espécie identificada (ex.: confiança insuficiente) ou avaliação ambiental opcional.
+### Relacionar usuários e análises (`INNER JOIN`)
+```sql
+SELECT
+    u.id AS user_id,
+    u.name AS user_name,
+    u.email,
+    pa.id AS analysis_id,
+    pa.status,
+    pa.confidence_score,
+    pa.created_at
+FROM users AS u
+INNER JOIN plant_analyses AS pa
+    ON pa.user_id = u.id
+ORDER BY pa.created_at DESC
+LIMIT 50;
+```
 
+### Histórico completo de um usuário (`LEFT JOIN` com isolamento por `user_id`)
 ```sql
 SELECT
     pa.id AS analysis_id,
-    u.full_name AS author_name,
     pa.status,
     bs.scientific_name,
     bs.common_name,
-    pi.confidence_score,
-    hd.overall_condition,
-    hd.hydration_signal,
-    ea.apparent_light_level,
+    pa.confidence_score,
+    hd.general_health,
+    ea.lighting_assessment,
+    ea.drainage_assessment,
     pa.created_at
 FROM plant_analyses AS pa
-INNER JOIN users AS u
-    ON u.id = pa.user_id
-LEFT JOIN plant_identifications AS pi
-    ON pi.analysis_id = pa.id
-   AND pi.is_primary = TRUE
 LEFT JOIN botanical_species AS bs
-    ON bs.id = pi.species_id
+    ON bs.id = pa.botanical_species_id
 LEFT JOIN health_diagnostics AS hd
     ON hd.analysis_id = pa.id
 LEFT JOIN environmental_assessments AS ea
     ON ea.analysis_id = pa.id
 WHERE pa.user_id = :user_id
-ORDER BY pa.created_at DESC;
+ORDER BY pa.created_at DESC
+LIMIT 20;
 ```
 
 ---
 
-## 7. GROUP BY e HAVING — Agregações Analíticas
+## 7. GROUP BY e HAVING — Espécies e Diagnósticos
 
-- `WHERE` filtra **linhas antes** da agregação.
-- `HAVING` filtra **grupos depois** da agregação.
-
+### Contabilizar espécies identificadas
 ```sql
--- Espécies identificadas com pelo menos 5 análises confiáveis nos últimos 30 dias
 SELECT
-    bs.family,
     bs.scientific_name,
-    COUNT(pi.id) AS total_identifications,
-    ROUND(AVG(pi.confidence_score), 4) AS avg_confidence
-FROM plant_identifications AS pi
+    bs.common_name,
+    bs.family,
+    COUNT(pa.id) AS total_analyses,
+    ROUND(AVG(pa.confidence_score), 4) AS avg_confidence
+FROM botanical_species AS bs
+INNER JOIN plant_analyses AS pa
+    ON pa.botanical_species_id = bs.id
+GROUP BY bs.id, bs.scientific_name, bs.common_name, bs.family
+HAVING COUNT(pa.id) >= 1
+ORDER BY total_analyses DESC;
+```
+
+### Agrupar diagnósticos por espécie
+```sql
+SELECT
+    bs.scientific_name,
+    hd.general_health,
+    hd.confidence_level,
+    COUNT(hd.id) AS total_diagnostics
+FROM health_diagnostics AS hd
+INNER JOIN plant_analyses AS pa
+    ON pa.id = hd.analysis_id
 INNER JOIN botanical_species AS bs
-    ON bs.id = pi.species_id
-WHERE pi.is_primary = TRUE
-  AND pi.created_at >= NOW() - INTERVAL '30 days'
-GROUP BY bs.family, bs.scientific_name
-HAVING COUNT(pi.id) >= 5
-   AND AVG(pi.confidence_score) >= 0.70
-ORDER BY total_identifications DESC;
+    ON bs.id = pa.botanical_species_id
+GROUP BY bs.scientific_name, hd.general_health, hd.confidence_level
+ORDER BY total_diagnostics DESC, bs.scientific_name ASC;
 ```
 
 ---
 
 ## 8. Subqueries — Consultas Aninhadas e EXISTS
 
-Use `EXISTS` quando você só precisa saber se existe ao menos um registro relacionado — o otimizador do PostgreSQL interrompe a varredura na primeira correspondência (Semi Join).
-
 ```sql
--- Análises que tiveram fallback de IA (Gemini falhou e Grok assumiu)
-SELECT
-    pa.id,
-    pa.status,
-    pa.created_at
+-- Análises que precisaram de fallback de IA (ex.: Grok)
+SELECT pa.id, pa.status, pa.created_at
 FROM plant_analyses AS pa
 WHERE EXISTS (
     SELECT 1
     FROM ai_provider_logs AS log
     WHERE log.analysis_id = pa.id
-      AND log.used_fallback = TRUE
+      AND log.status = 'fallback_success'
 )
 ORDER BY pa.created_at DESC;
 ```
 
 ---
 
-## 9. CTEs (WITH) — Consultas Legíveis em Etapas
-
-Common Table Expressions dividem consultas complexas em blocos nomeados e fáceis de auditar.
+## 9. CTEs (WITH) — Telemetria de Provedores de IA
 
 ```sql
 WITH provider_stats AS (
     SELECT
-        provider_name,
+        provider,
         COUNT(*) AS total_calls,
-        COUNT(*) FILTER (WHERE status = 'error') AS failed_calls,
-        ROUND(AVG(latency_ms)::numeric, 2) AS avg_latency_ms,
-        PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_latency_ms
+        COUNT(*) FILTER (WHERE status <> 'success') AS non_ok_calls,
+        ROUND(AVG(latency_ms)::numeric, 2) AS avg_latency_ms
     FROM ai_provider_logs
     WHERE created_at >= NOW() - INTERVAL '7 days'
-    GROUP BY provider_name
+    GROUP BY provider
 )
 SELECT
-    provider_name,
+    provider,
     total_calls,
-    failed_calls,
-    ROUND((failed_calls::numeric / NULLIF(total_calls, 0)) * 100, 2) AS error_rate_pct,
-    avg_latency_ms,
-    ROUND(p95_latency_ms::numeric, 2) AS p95_latency_ms
+    non_ok_calls,
+    ROUND((non_ok_calls::numeric / NULLIF(total_calls, 0)) * 100, 2) AS non_ok_pct,
+    avg_latency_ms
 FROM provider_stats
 ORDER BY total_calls DESC;
 ```
 
 ---
 
-## 10. Window Functions — Rankings e Comparações Históricas
-
-Ao contrário de `GROUP BY`, Window Functions **não colapsam linhas**: permitem ranquear candidatos ou comparar uma análise com a anterior do mesmo usuário.
+## 10. Window Functions — Rankings e Evolução por Usuário
 
 ```sql
--- Top 3 espécies candidatas por análise usando ROW_NUMBER()
-WITH ranked_candidates AS (
-    SELECT
-        pi.analysis_id,
-        bs.scientific_name,
-        pi.confidence_score,
-        ROW_NUMBER() OVER (
-            PARTITION BY pi.analysis_id
-            ORDER BY pi.confidence_score DESC, pi.created_at ASC
-        ) AS candidate_rank,
-        AVG(pi.confidence_score) OVER (
-            PARTITION BY pi.analysis_id
-        ) AS analysis_avg_confidence
-    FROM plant_identifications AS pi
-    INNER JOIN botanical_species AS bs
-        ON bs.id = pi.species_id
-)
+-- Identificações ranqueadas por confiança dentro de cada análise
 SELECT
-    analysis_id,
-    candidate_rank,
-    scientific_name,
-    confidence_score,
-    ROUND(analysis_avg_confidence, 4) AS analysis_avg_confidence
-FROM ranked_candidates
-WHERE candidate_rank <= 3
-ORDER BY analysis_id, candidate_rank;
-```
-
-```sql
--- Comparar intervalo entre análises consecutivas de cada usuário usando LAG()
-SELECT
-    user_id,
-    id AS analysis_id,
-    created_at,
-    LAG(created_at) OVER (
-        PARTITION BY user_id
-        ORDER BY created_at
-    ) AS previous_analysis_at,
-    created_at - LAG(created_at) OVER (
-        PARTITION BY user_id
-        ORDER BY created_at
-    ) AS time_since_previous
-FROM plant_analyses
-ORDER BY user_id, created_at;
+    pi.analysis_id,
+    bs.scientific_name,
+    pi.provider,
+    pi.confidence_score,
+    ROW_NUMBER() OVER (
+        PARTITION BY pi.analysis_id
+        ORDER BY pi.confidence_score DESC, pi.created_at ASC
+    ) AS candidate_rank
+FROM plant_identifications AS pi
+LEFT JOIN botanical_species AS bs
+    ON bs.id = pi.botanical_species_id;
 ```
 
 ---
 
-## 11. Indexes — B-Tree, Compostos, Parciais e GIN
+## 11. Indexes — B-Tree, Compostos, Parciais e GIN (`pg_trgm`)
 
-Índices aceleram leituras, mas têm custo em `INSERT`/`UPDATE` e armazenamento. Sempre crie índices justificados por padrões reais de consulta:
+Todos os índices abaixo já estão aplicados no Neon PostgreSQL (migrations `0002_core_schema` e `0003_auth_sessions`):
 
-```sql
--- 1. Índice B-Tree composto para histórico paginado por usuário (mais recente primeiro)
-CREATE INDEX ix_plant_analyses_user_created_at
-    ON plant_analyses (user_id, created_at DESC);
-
--- 2. Índice único parcial: garante no máximo UMA identificação primária por análise
-CREATE UNIQUE INDEX uq_plant_identifications_primary_per_analysis
-    ON plant_identifications (analysis_id)
-    WHERE is_primary = TRUE;
-
--- 3. Índice GIN com pg_trgm (extensão habilitada na migration 0001_infra)
---    Acelera buscas parciais: WHERE scientific_name ILIKE '%monstera%'
-CREATE INDEX ix_botanical_species_scientific_name_trgm
-    ON botanical_species USING GIN (scientific_name gin_trgm_ops);
-
--- 4. Índice parcial para monitorar apenas erros recentes de provedores de IA
-CREATE INDEX ix_ai_provider_logs_errors_created_at
-    ON ai_provider_logs (created_at DESC)
-    WHERE status = 'error';
-```
+- **Composto ordenado:** `ix_plant_analyses_user_created_at ON plant_analyses (user_id, created_at DESC)` — acelera o histórico paginado e o isolamento por usuário.
+- **Parcial de sessões ativas:** `ix_user_sessions_user_id_active ON user_sessions (user_id, expires_at DESC) WHERE revoked_at IS NULL` — ignora sessões revogadas no índice.
+- **GIN com trigramas (`pg_trgm`):** `ix_botanical_species_scientific_name_trgm` e `ix_botanical_species_common_name_trgm` — acelera buscas `ILIKE '%termo%'`.
+- **Parcial de erros de IA:** `ix_ai_provider_logs_errors ON ai_provider_logs (created_at DESC) WHERE status <> 'success'`.
 
 ---
 
-## 12. Views — Abstração de Relatórios Reutilizáveis
-
-Views encapsulam `JOIN`s recorrentes mantendo o SQL centralizado e auditável no banco.
+## 12. Views — Relatórios Consolidados
 
 ```sql
-CREATE OR REPLACE VIEW vw_analysis_summary AS
+CREATE OR REPLACE VIEW vw_user_analysis_overview AS
 SELECT
     pa.id AS analysis_id,
     pa.user_id,
     pa.status,
     bs.scientific_name,
     bs.common_name,
-    bs.family,
-    pi.confidence_score AS identification_confidence,
-    hd.overall_condition,
-    hd.hydration_signal,
-    ea.apparent_light_level,
-    ea.physical_measurement_recommended,
+    pa.confidence_score,
+    hd.general_health,
+    ea.lighting_assessment,
     pa.created_at
 FROM plant_analyses AS pa
-LEFT JOIN plant_identifications AS pi
-    ON pi.analysis_id = pa.id
-   AND pi.is_primary = TRUE
-LEFT JOIN botanical_species AS bs
-    ON bs.id = pi.species_id
-LEFT JOIN health_diagnostics AS hd
-    ON hd.analysis_id = pa.id
-LEFT JOIN environmental_assessments AS ea
-    ON ea.analysis_id = pa.id;
+LEFT JOIN botanical_species AS bs ON bs.id = pa.botanical_species_id
+LEFT JOIN health_diagnostics AS hd ON hd.analysis_id = pa.id
+LEFT JOIN environmental_assessments AS ea ON ea.analysis_id = pa.id;
 ```
 
 ---
 
-## 13. Transactions — Atomicidade e Isolamento
+## 13. Transactions — Atomicidade em Cadastro e Rotação de Sessão
 
-Operações que gravam em múltiplas tabelas (ex.: criar uma análise e registrar os metadados das imagens enviadas) devem ocorrer dentro de uma única transação (`ACID`): ou tudo persiste, ou nada persiste.
+No endpoint `POST /api/v1/auth/register`, a inserção em `users` e a criação da sessão inicial em `user_sessions` acontecem na **mesma transação**: se qualquer passo falhar, `ROLLBACK` evita contas órfãs sem sessão ou dados inconsistentes.
 
-```sql
-BEGIN;
-
--- 1. Cria a análise
-INSERT INTO plant_analyses (id, user_id, status, location_context)
-VALUES (
-    '11111111-1111-4111-8111-111111111111',
-    '22222222-2222-4222-8222-222222222222',
-    'pending',
-    'varanda com sol indireto'
-);
-
-SAVEPOINT before_images;
-
--- 2. Registra metadados da imagem vinculada
-INSERT INTO plant_images (
-    analysis_id,
-    image_role,
-    storage_key,
-    mime_type,
-    file_size_bytes,
-    width_px,
-    height_px,
-    sha256_hash
-)
-VALUES (
-    '11111111-1111-4111-8111-111111111111',
-    'leaf',
-    'uploads/2026/12/leaf-01.webp',
-    'image/webp',
-    245120,
-    1280,
-    960,
-    'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
-);
-
--- Em caso de erro parcial recuperável: ROLLBACK TO SAVEPOINT before_images;
--- Em caso de erro fatal: ROLLBACK;
-COMMIT;
-```
+Na renovação (`POST /api/v1/auth/refresh`), a rotação do `refresh_token_hash` usa `UPDATE ... WHERE id = :session_id AND refresh_token_hash = :old_hash AND revoked_at IS NULL RETURNING ...`, garantindo atomicidade contra corrida/reuso de token antigo.
 
 ---
 
-## 14. Otimização com EXPLAIN (ANALYZE, BUFFERS)
+## 14. EXPLAIN (ANALYZE, BUFFERS) Real no Neon PostgreSQL 18.7
 
-Nunca adivinhe performance de consultas: meça com `EXPLAIN (ANALYZE, BUFFERS)`.
+> **Regra de segurança:** nunca execute `EXPLAIN ANALYZE` em produção sobre comandos de escrita (`INSERT`/`UPDATE`/`DELETE`), pois `ANALYZE` executa a instrução de fato. Use apenas em consultas `SELECT` de leitura.
 
-> **Atenção:** `EXPLAIN ANALYZE` **executa** a consulta de verdade. Para testar `UPDATE` ou `DELETE` sem alterar dados, envolva em `BEGIN; EXPLAIN (ANALYZE, BUFFERS) ...; ROLLBACK;`.
+### Plano 1 — Histórico de um usuário (`plant_analyses` + `botanical_species`)
+Executado sobre o banco real `neondb` (Neon PostgreSQL 18.7):
 
-### Exemplo: Antes e Depois do Índice Composto
-
-```sql
-EXPLAIN (ANALYZE, BUFFERS)
-SELECT id, status, created_at
-FROM plant_analyses
-WHERE user_id = '22222222-2222-4222-8222-222222222222'
-ORDER BY created_at DESC
-LIMIT 20;
+```text
+Limit  (cost=20.10..20.10 rows=2 width=536) (actual time=0.045..0.046 rows=0.00 loops=1)
+  Buffers: shared hit=5
+  ->  Sort  (cost=20.10..20.10 rows=2 width=536)
+        ->  Hash Right Join  (cost=9.53..20.09 rows=2 width=536)
+              ->  Seq Scan on botanical_species bs  (never executed)
+              ->  Hash  (cost=9.50..9.50 rows=2 width=134)
+                    ->  Bitmap Heap Scan on plant_analyses pa
+                          ->  Bitmap Index Scan on ix_plant_analyses_user_created_at
+                                Index Cond: (user_id = '00000000-0000-0000-0000-000000000001'::uuid)
+                                Index Searches: 1
+Planning Time: 2.100 ms
+Execution Time: 0.101 ms
 ```
 
-**O que observar no plano de execução:**
-1. **Sem índice composto (`user_id, created_at DESC`):**
-   - Aparecerá `Seq Scan on plant_analyses` + `Sort (top-N heapsort)`, lendo todas as páginas da tabela (`Buffers: shared hit=... read=...`).
-2. **Com `ix_plant_analyses_user_created_at`:**
-   - Aparecerá `Index Scan using ix_plant_analyses_user_created_at on plant_analyses` **sem etapa de `Sort`**, pois as tuplas já saem na ordem exata de `created_at DESC`.
-3. **Verifique sempre:**
-   - `actual time` vs `cost` estimado (se houver grande divergência, execute `ANALYZE plant_analyses;` para atualizar estatísticas do planner).
-   - `Rows Removed by Filter`: número alto indica que o índice não está seletivo o suficiente.
-   - `Buffers: shared read`: páginas buscadas do disco; reduzir leituras melhora drasticamente a latência no Neon.
+**Análise prática:**
+- O planejador escolheu imediatamente o índice composto `ix_plant_analyses_user_created_at` (`Bitmap Index Scan`, `Index Searches: 1`).
+- Como não houve linhas retornadas na tabela recém-criada, o lado de `botanical_species` recebeu `(never executed)`, economizando I/O.
+- `Execution Time: 0.101 ms` com `Buffers: shared hit=5`.
 
-### Exemplo: Busca Textual com `pg_trgm`
-
-```sql
-EXPLAIN (ANALYZE, BUFFERS)
-SELECT id, scientific_name, common_name
-FROM botanical_species
-WHERE scientific_name ILIKE '%monstera%';
+### Plano 2 — Busca `ILIKE '%monstera%'` em `botanical_species`
+```text
+Sort  (cost=10.51..10.52 rows=1 width=1110) (actual time=0.016..0.016 rows=0.00 loops=1)
+  ->  Seq Scan on botanical_species  (cost=0.00..10.50 rows=1 width=1110)
+        Filter: ((scientific_name)::text ~~* '%monstera%'::text)
+Planning Time: 0.550 ms
+Execution Time: 0.042 ms
 ```
 
-- Um índice B-Tree comum **não** ajuda em `ILIKE '%termo%'` (wildcard no início).
-- Com o índice `GIN (scientific_name gin_trgm_ops)` habilitado pela extensão `pg_trgm` (já instalada na migration `0001_infra`), o PostgreSQL usa `Bitmap Index Scan` em vez de `Seq Scan`.
+**Lição importante de PostgreSQL:** mesmo com o índice GIN `ix_botanical_species_scientific_name_trgm` criado, o otimizador baseado em custo escolhe `Seq Scan` quando a tabela é muito pequena (custo de ler 1 página é menor que descer o índice). À medida que o catálogo cresce e o `ANALYZE` atualiza `pg_statistic`, o PostgreSQL passa automaticamente a usar `Bitmap Index Scan` sobre o índice GIN `pg_trgm`.
 
 ---
 
 ## 15. Consultas Parametrizadas e Prevenção de SQL Injection
 
-**NUNCA** concatene strings de usuário em consultas SQL (`f"SELECT ... WHERE email = '{email}'"`).
-
-No FolhaLab, toda consulta SQL explícita via SQLAlchemy 2.0 usa **parâmetros vinculados (`:param`)**, enviados separadamente ao driver `psycopg`:
-
-```python
-from sqlalchemy import text
-from sqlalchemy.orm import Session
-
-SQL_FIND_SPECIES = text(
-    """
-    SELECT id, scientific_name, common_name
-    FROM botanical_species
-    WHERE scientific_name ILIKE :pattern
-    ORDER BY scientific_name
-    LIMIT :limit
-    """
-)
-
-
-def search_species(session: Session, query: str, limit: int = 10):
-    return session.execute(
-        SQL_FIND_SPECIES,
-        {"pattern": f"%{query.strip()}%", "limit": limit},
-    ).mappings().all()
-```
-
-Dessa forma, mesmo que `query` contenha `'; DROP TABLE users; --`, o PostgreSQL trata o valor estritamente como dado literal, nunca como código SQL executável.
+Todos os repositórios em `backend/app/repositories/` (`user_repository.py`, `session_repository.py`, `analysis_repository.py`) utilizam exclusivamente consultas SQL parametrizadas com `sqlalchemy.text("... :param ...")`. Nenhuma entrada de usuário é concatenada em strings SQL.

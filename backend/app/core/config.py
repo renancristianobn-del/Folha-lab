@@ -9,12 +9,20 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from pydantic import Field, computed_field, field_validator
+from pydantic import Field, computed_field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Resolve the monorepo root `.env` file regardless of the working directory
 ROOT_DIR = Path(__file__).resolve().parents[3]
 DEFAULT_ENV_FILE = ROOT_DIR / ".env"
+
+DEV_DEFAULT_AUTH_SECRET = "dev-only-insecure-secret-change-before-production-0123456789"
+INSECURE_SECRET_PLACEHOLDERS = {
+    DEV_DEFAULT_AUTH_SECRET,
+    "replace_with_a_cryptographically_secure_random_key",
+    "changeme",
+    "secret",
+}
 
 
 def normalize_postgresql_url(url: str, *, require_ssl: bool = False) -> str:
@@ -88,6 +96,82 @@ class Settings(BaseSettings):
     db_max_overflow: int = Field(default=10, ge=0, le=100)
     db_pool_recycle: int = Field(default=300, ge=30)
     db_echo: bool = Field(default=False)
+
+    # Authentication & session security
+    auth_secret_key: str = Field(default=DEV_DEFAULT_AUTH_SECRET)
+    auth_access_token_expire_minutes: int = Field(default=30, ge=5, le=120)
+    auth_refresh_token_expire_days: int = Field(default=7, ge=1, le=30)
+    auth_cookie_secure: bool | None = Field(default=None)
+    auth_cookie_samesite: Literal["lax", "strict", "none"] = Field(default="lax")
+    auth_cookie_domain: str | None = Field(default=None)
+    auth_login_max_attempts: int = Field(default=5, ge=1, le=50)
+    auth_login_window_seconds: int = Field(default=300, ge=30, le=3600)
+    trust_proxy_headers: bool = Field(default=False)
+
+    # Storage & secure image processing
+    storage_backend: Literal["local"] = Field(default="local")
+    storage_local_path: str = Field(default="./storage/uploads")
+    max_upload_size_mb: int = Field(default=10, ge=1, le=20)
+    max_image_dimension_px: int = Field(default=2048, ge=256, le=8192)
+    max_image_pixels: int = Field(default=25_000_000, ge=1_000_000, le=100_000_000)
+
+    # Botanical identification providers (Pl@ntNet + GBIF)
+    plantnet_api_key: str | None = Field(default=None)
+    plantnet_base_url: str = Field(default="https://my-api.plantnet.org/v2")
+    plantnet_project: str = Field(default="all")
+    gbif_base_url: str = Field(default="https://api.gbif.org/v1")
+    botanical_http_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
+    botanical_min_confidence: float = Field(default=0.35, ge=0.05, le=0.95)
+
+    @computed_field
+    @property
+    def max_upload_size_bytes(self) -> int:
+        """Maximum allowed raw upload size in bytes."""
+        return self.max_upload_size_mb * 1024 * 1024
+
+    @computed_field
+    @property
+    def resolved_storage_path(self) -> Path:
+        """Resolve local storage path relative to the monorepo root when relative."""
+        raw = Path(self.storage_local_path)
+        if raw.is_absolute():
+            return raw
+        return (ROOT_DIR / raw).resolve()
+
+    @computed_field
+    @property
+    def effective_cookie_secure(self) -> bool:
+        """Enforce Secure cookies automatically in staging/production unless overridden."""
+        if self.auth_cookie_secure is not None:
+            return self.auth_cookie_secure
+        return self.app_env in ("staging", "production")
+
+    @model_validator(mode="after")
+    def validate_security_invariants(self) -> "Settings":
+        """Fail fast on dangerous CORS, cookie, debug, or secret configurations."""
+        origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+        if "*" in origins:
+            raise ValueError(
+                "CORS_ORIGINS nao pode conter wildcard '*' quando credenciais/cookies estao ativos."
+            )
+
+        if self.auth_cookie_samesite == "none" and not self.effective_cookie_secure:
+            raise ValueError(
+                "AUTH_COOKIE_SAMESITE='none' exige AUTH_COOKIE_SECURE=true (HTTPS)."
+            )
+
+        if self.app_env in ("staging", "production"):
+            secret = self.auth_secret_key.strip()
+            if len(secret) < 32 or secret in INSECURE_SECRET_PLACEHOLDERS:
+                raise ValueError(
+                    "AUTH_SECRET_KEY forte (>= 32 caracteres, nao padrao) e obrigatoria "
+                    "em staging e production."
+                )
+
+        if self.app_env == "production" and self.app_debug:
+            raise ValueError("APP_DEBUG nao pode ser true em production.")
+
+        return self
 
     @field_validator("api_v1_prefix")
     @classmethod

@@ -55,3 +55,31 @@ def test_settings_raises_when_neon_target_missing_url() -> None:
     )
     with pytest.raises(ValueError, match="DATABASE_URL_NEON"):
         _ = neon_settings.active_database_url
+
+
+def test_settings_rejects_wildcard_cors_with_credentials() -> None:
+    with pytest.raises(ValueError, match="CORS_ORIGINS"):
+        Settings(_env_file=None, cors_origins="*")
+
+
+def test_settings_rejects_samesite_none_without_secure_cookie() -> None:
+    with pytest.raises(ValueError, match="AUTH_COOKIE_SAMESITE"):
+        Settings(
+            _env_file=None,
+            app_env="development",
+            auth_cookie_samesite="none",
+            auth_cookie_secure=False,
+        )
+
+
+def test_settings_rejects_default_or_short_secret_and_debug_in_production() -> None:
+    with pytest.raises(ValueError, match="AUTH_SECRET_KEY"):
+        Settings(_env_file=None, app_env="production")
+
+    with pytest.raises(ValueError, match="APP_DEBUG"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            app_debug=True,
+            auth_secret_key="a" * 48,
+        )

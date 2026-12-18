@@ -1,156 +1,101 @@
 # Arquitetura do Banco de Dados — FolhaLab
 
-O FolhaLab utiliza **PostgreSQL padrão** (versão 16+) como banco relacional principal, sem dependência de Supabase ou recursos proprietários de fornecedores. Todo o esquema, constraints, índices e migrations são compatíveis tanto com **PostgreSQL local** quanto com **Neon PostgreSQL**.
+O FolhaLab utiliza **PostgreSQL padrão** (compatível com PostgreSQL 16+ local e **Neon PostgreSQL 18.7** remoto), sem dependência de Supabase ou recursos proprietários. Todo o schema é versionado via **Alembic** com SQL explícito, facilitando tanto a administração em produção quanto o aprendizado prático de SQL via **DBeaver Community**.
 
 ---
 
-## 1. Estratégia de Ambientes (Local vs. Neon)
+## 1. Estratégia de Ambientes (Neon Oficial vs. PostgreSQL Local)
 
-A troca entre ambientes é controlada exclusivamente por variáveis de ambiente (`.env`), resolvidas em `backend/app/core/config.py`:
+A troca entre ambientes é controlada exclusivamente por variáveis de ambiente no arquivo `.env` (ignorado pelo Git), resolvidas em `backend/app/core/config.py`:
 
 | Variável | Valores | Descrição |
 | --- | --- | --- |
-| `DATABASE_TARGET` | `local` \| `neon` | Seleciona qual URL de conexão o backend e o Alembic utilizarão. |
-| `DATABASE_URL_LOCAL` | `postgresql+psycopg://...` | String de conexão do PostgreSQL local (Docker Compose ou instalação nativa). |
-| `DATABASE_URL_NEON` | `postgresql+psycopg://...?sslmode=require` | String de conexão do Neon PostgreSQL. O sistema força `sslmode=require` automaticamente quando `DATABASE_TARGET=neon`. |
-| `DATABASE_URL` | (opcional) | Sobrescreve explicitamente o alvo (útil em plataformas de hospedagem e CI). |
+| `DATABASE_TARGET` | `neon` \| `local` | Seleciona qual banco PostgreSQL a API e o Alembic utilizarão. |
+| `DATABASE_URL_NEON` | `postgresql+psycopg://...?sslmode=require` | Conexão oficial do Neon PostgreSQL. O sistema força `sslmode=require` automaticamente quando `DATABASE_TARGET=neon`. |
+| `DATABASE_URL_LOCAL` | `postgresql+psycopg://...` | Conexão do PostgreSQL local (Docker Compose ou instalação nativa). |
+| `DATABASE_URL` | (opcional) | Sobrescreve explicitamente a URL ativa (útil em CI e hospedagem). |
 
-### Subindo PostgreSQL Local via Docker Compose
+### Neon PostgreSQL (Ambiente Oficial — Validado na Fase 2)
+- Projeto existente no painel Neon: `aged-thunder-76585452` (banco `neondb`, PostgreSQL 18.7, SSL obrigatório via `sslmode=require`).
+- Credenciais reais ficam **exclusivamente** no `.env` local (nunca no `.env.example`, nunca no Git).
 
+### PostgreSQL Local via Docker Compose (Opcional para dev offline)
 ```bash
 cp .env.example .env
+# Ajuste DATABASE_TARGET=local no .env
 docker compose up -d postgres
-docker compose ps
 ```
-
-O `docker-compose.yml` provisiona `postgres:16-alpine` com:
-- Volume persistente nomeado (`folhalab_pgdata`).
-- Healthcheck nativo com `pg_isready`.
-- Script de inicialização `database/init/01_extensions.sql` (`pg_trgm`).
-- Timezone padronizado em `UTC`.
-
-### Alternando para Neon PostgreSQL
-
-1. Crie um projeto e banco no painel do Neon.
-2. Copie a connection string PostgreSQL (preferencialmente com endpoint pooled ou direct para migrations).
-3. No seu arquivo `.env` local (nunca versionado):
-   ```dotenv
-   DATABASE_TARGET=neon
-   DATABASE_URL_NEON=postgresql+psycopg://SEU_USUARIO:SUA_SENHA@SEU-ENDPOINT.neon.tech/folhalab?sslmode=require
-   ```
-4. Valide o SQL antes de aplicar e execute a migration:
-   ```bash
-   cd backend
-   alembic upgrade head --sql
-   alembic upgrade head
-   ```
 
 ---
 
 ## 2. Administração com DBeaver Community
 
-### Conectando ao PostgreSQL Local
-1. Abra o **DBeaver Community** → **New Database Connection** → **PostgreSQL**.
-2. Preencha com os valores do seu `.env`:
-   - **Host:** `localhost`
-   - **Port:** `5432`
-   - **Database:** `folhalab_dev`
-   - **Username:** `folhalab_dev`
-   - **Password:** senha definida em `POSTGRES_PASSWORD`
-3. Clique em **Test Connection** e **Finish**.
-
 ### Conectando ao Neon PostgreSQL
-1. Crie uma nova conexão **PostgreSQL** no DBeaver.
-2. Informe **Host** (`*.neon.tech`), **Port** (`5432`), **Database**, **Username** e **Password**.
+1. Abra o **DBeaver Community** → **New Database Connection** → **PostgreSQL**.
+2. Preencha **Host**, **Port (`5432`)**, **Database (`neondb`)**, **Username** e **Password** usando os dados do seu `.env` local.
 3. Na aba **SSL**, habilite **Use SSL** e selecione **SSL mode = `require`**.
-4. Teste a conexão e execute `database/queries/01_health_and_diagnostics.sql` para inspecionar versão, extensões e revisão Alembic.
+4. Clique em **Test Connection** e execute `database/queries/01_health_and_diagnostics.sql` e `database/queries/02_study_examples.sql`.
 
 ---
 
-## 3. Modelagem Relacional Planejada (8 Entidades)
+## 3. Modelagem Relacional Implementada (Fase 2)
 
-O diagrama ER completo está versionado em `database/diagrams/er_model.mmd`:
+Diagrama completo versionado em `database/diagrams/er_model.mmd`:
 
 ```mermaid
 erDiagram
-    users ||--o{ plant_analyses : "cria"
+    users ||--o{ user_sessions : "autentica"
+    users ||--o{ plant_analyses : "realiza"
+    botanical_species ||--o{ plant_analyses : "especie_consolidada"
+    botanical_species ||--o{ plant_identifications : "candidata_identificada"
     plant_analyses ||--o{ plant_images : "contem"
     plant_analyses ||--o{ plant_identifications : "gera"
-    botanical_species ||--o{ plant_identifications : "classifica"
     plant_analyses ||--o| health_diagnostics : "possui"
     plant_analyses ||--o| environmental_assessments : "possui"
     plant_analyses ||--o{ ai_provider_logs : "registra"
 ```
 
-### Resumo das Entidades e Relacionamentos
+### Detalhamento das 9 Tabelas Implementadas
 
-| Entidade | Papel no Sistema | Relacionamentos Principais |
+| Tabela | Colunas Principais | Constraints Chave | Índices Dedicados |
+| --- | --- | --- | --- |
+| `users` | `id`, `name`, `email`, `password_hash`, `is_active`, `created_at`, `updated_at` | `PK(id)`, `UNIQUE(email)`, `CHECK(char_length(trim(name)) >= 2)`, `CHECK(email = lower(trim(email)))` | Índice único de `email` + trigger `trg_users_set_updated_at` |
+| `user_sessions` | `id`, `user_id`, `refresh_token_hash`, `user_agent`, `ip_address`, `expires_at`, `revoked_at`, `created_at`, `last_used_at` | `PK(id)`, `FK(user_id) ON DELETE CASCADE`, `UNIQUE(refresh_token_hash)`, `CHECK(expires_at > created_at)` | `ix_user_sessions_user_id_active` (parcial `WHERE revoked_at IS NULL`) |
+| `botanical_species` | `id`, `scientific_name`, `common_name`, `family`, `genus`, `taxonomic_rank`, `gbif_taxon_key`, `plantnet_reference`, `created_at`, `updated_at` | `PK(id)`, `UNIQUE(scientific_name)`, `UNIQUE(gbif_taxon_key)`, `CHECK(taxonomic_rank IN (...))`, `CHECK(gbif_taxon_key > 0)` | `ix_botanical_species_family_genus` (B-Tree), `ix_botanical_species_scientific_name_trgm` (GIN `pg_trgm`), `ix_botanical_species_common_name_trgm` (GIN `pg_trgm`) |
+| `plant_analyses` | `id`, `user_id`, `status`, `botanical_species_id`, `confidence_score`, `created_at`, `updated_at` | `PK(id)`, `FK(user_id) ON DELETE CASCADE`, `FK(botanical_species_id) ON DELETE SET NULL`, `CHECK(status IN (...))`, `CHECK(confidence_score BETWEEN 0 AND 1)` | `ix_plant_analyses_user_created_at (user_id, created_at DESC)`, `ix_plant_analyses_status_created_at`, `ix_plant_analyses_species_id` (parcial) |
+| `plant_images` | `id`, `analysis_id`, `image_type`, `storage_path`, `mime_type`, `file_size`, `created_at` | `PK(id)`, `FK(analysis_id) ON DELETE CASCADE`, `CHECK(image_type IN (...))`, `CHECK(mime_type IN ('image/jpeg','image/png','image/webp'))`, `CHECK(file_size BETWEEN 1 AND 20971520)` | `ix_plant_images_analysis_id` |
+| `plant_identifications` | `id`, `analysis_id`, `botanical_species_id`, `provider`, `confidence_score`, `alternatives`, `raw_response`, `created_at` | `PK(id)`, `FK(analysis_id) ON DELETE CASCADE`, `FK(botanical_species_id) ON DELETE SET NULL`, `CHECK(provider IN ('plantnet','gbif','consolidated'))`, `CHECK(confidence_score BETWEEN 0 AND 1)`, `CHECK(jsonb_typeof(alternatives) = 'array')` | `ix_plant_identifications_analysis_confidence (analysis_id, confidence_score DESC)`, `ix_plant_identifications_species_id` (parcial) |
+| `health_diagnostics` | `id`, `analysis_id`, `general_health`, `visible_symptoms`, `possible_diseases`, `water_stress_indicators`, `recommendations`, `confidence_level`, `created_at` | `PK(id)`, `UNIQUE(analysis_id)` (1:0..1), `FK(analysis_id) ON DELETE CASCADE`, `CHECK(general_health IN (...))`, `CHECK(confidence_level IN ('low','medium','high'))`, `CHECK(jsonb_typeof(...) = ...)` | Índice único automático em `analysis_id` |
+| `environmental_assessments` | `id`, `analysis_id`, `apparent_soil_characteristics`, `lighting_assessment`, `drainage_assessment`, `cultivation_recommendations`, `limitations`, `created_at` | `PK(id)`, `UNIQUE(analysis_id)` (1:0..1), `FK(analysis_id) ON DELETE CASCADE`, `CHECK(jsonb_typeof(...) = ...)` | Índice único automático em `analysis_id` |
+| `ai_provider_logs` | `id`, `analysis_id`, `provider`, `model`, `operation`, `status`, `latency_ms`, `error_category`, `created_at` | `PK(id)`, `FK(analysis_id) ON DELETE SET NULL`, `CHECK(provider IN ('gemini','grok','plantnet','gbif'))`, `CHECK(status IN (...))`, `CHECK(latency_ms >= 0)` | `ix_ai_provider_logs_analysis_id` (parcial), `ix_ai_provider_logs_provider_created_at`, `ix_ai_provider_logs_errors` (parcial `WHERE status <> 'success'`) |
+
+---
+
+## 4. Decisões de Normalização e Integridade
+
+1. **UUID nativo (`gen_random_uuid()`):** evita enumeração sequencial de IDs (IDOR) sem depender de extensões extras.
+2. **Normalização em 3FN sem duplicação:** `botanical_species` centraliza taxonomia (`scientific_name`, `common_name`, `family`, `genus`, `gbif_taxon_key`). `plant_analyses.botanical_species_id` armazena apenas a FK da espécie consolidada (para consultas rápidas de histórico e agregações), enquanto `plant_identifications` guarda o histórico detalhado por provedor (`plantnet`, `gbif`, `consolidated`).
+3. **Critério rigoroso para `JSONB`:** colunas filtráveis/agregáveis (`status`, `general_health`, `confidence_level`, `lighting_assessment`, `drainage_assessment`, `provider`) são colunas escalares tipadas. `JSONB` foi restrito a coleções variáveis (listas de sintomas, hipóteses, alternativas e recomendações), todas protegidas por `CHECK (jsonb_typeof(...) = 'array'|'object')`.
+4. **Regras `ON DELETE` explícitas:**
+   - `ON DELETE CASCADE` em dados estritamente pertencentes a uma análise ou conta (`user_sessions`, `plant_analyses`, `plant_images`, `plant_identifications`, `health_diagnostics`, `environmental_assessments`).
+   - `ON DELETE SET NULL` em `botanical_species_id` e `ai_provider_logs.analysis_id`, preservando telemetria operacional e histórico caso uma referência seja removida.
+5. **Imagens fora do PostgreSQL:** `plant_images` persiste apenas metadados (`storage_path`, `mime_type`, `file_size`, `image_type`).
+6. **Segurança em logs e sessões:** `ai_provider_logs` nunca armazena tokens ou API keys; `user_sessions` guarda apenas o hash SHA-256 (`CHAR(64)`) do refresh token.
+
+---
+
+## 5. Migrations Aplicadas (Alembic)
+
+| Revisão | Arquivo | Descrição |
 | --- | --- | --- |
-| `users` | Contas de usuários autenticados (hash Argon2, papéis, estado). | `1:N` com `plant_analyses`. |
-| `botanical_species` | Catálogo taxonômico normalizado (nome científico, popular, família, gênero, chave GBIF). | `1:N` com `plant_identifications`. |
-| `plant_analyses` | Sessão/agregado principal de uma análise enviada pelo usuário. | `N:1` `users`; `1:N` `plant_images`, `plant_identifications`, `ai_provider_logs`; `1:0..1` `health_diagnostics`, `environmental_assessments`. |
-| `plant_images` | Metadados e referências de armazenamento de cada fotografia enviada (folha, planta inteira, solo, ambiente). | `N:1` com `plant_analyses` (`ON DELETE CASCADE`). |
-| `plant_identifications` | Candidatos e espécie provável retornados por Pl@ntNet + GBIF com pontuação de confiança. | `N:1` `plant_analyses`, `N:1` `botanical_species` (anulável quando confiança insuficiente). |
-| `health_diagnostics` | Diagnóstico visual estruturado separando observações, hipóteses e recomendações. | `1:1` (via `UNIQUE(analysis_id)`) com `plant_analyses`. |
-| `environmental_assessments` | Avaliação visual de solo, drenagem, iluminação e indicação de medições físicas. | `1:1` (via `UNIQUE(analysis_id)`) com `plant_analyses`. |
-| `ai_provider_logs` | Auditoria técnica de chamadas de IA (Gemini/Grok, fallback, latência, tokens, códigos de erro — sem tokens secretos). | `N:1` com `plant_analyses` (`ON DELETE SET NULL`). |
+| `0001_infra` | `database/migrations/versions/20261217_0001_infra_infrastructure_bootstrap.py` | Extensão `pg_trgm` e função `public.set_updated_at()`. |
+| `0002_core_schema` | `database/migrations/versions/20261217_0002_core_schema.py` | Criação das 8 tabelas de domínio, 24 `CHECK`s, FKs, 3 triggers `set_updated_at()` e índices B-Tree/Parciais/GIN. |
+| `0003_auth_sessions` | `database/migrations/versions/20261217_0003_auth_sessions.py` | Criação da tabela `user_sessions` e índice parcial `ix_user_sessions_user_id_active`. |
 
----
-
-## 4. Decisões de Modelagem, Tipos, Constraints e Índices
-
-### Chaves Primárias (`UUID`)
-- Utilizamos `UUID` gerado nativamente pelo PostgreSQL (`DEFAULT gen_random_uuid()`, nativo desde PostgreSQL 13) para entidades expostas em URLs ou APIs (`users`, `plant_analyses`, `plant_images`, etc.).
-- **Justificativa:** evita enumeração sequencial de IDs (IDOR/scraping) e simplifica integrações distribuídas e merges de dados.
-
-### Timestamps (`TIMESTAMPTZ`)
-- Todas as colunas temporais usam `TIMESTAMPTZ` (timestamp with time zone) em UTC com `DEFAULT NOW()`.
-- A migration de infraestrutura `0001_infra` cria a função reutilizável `public.set_updated_at()`, que será anexada via trigger `BEFORE UPDATE` nas tabelas mutáveis da Fase 2. Assim, mesmo atualizações diretas via DBeaver mantêm `updated_at` consistente.
-
-### Constraints Explícitas e Convenção de Nomes
-Em `backend/app/core/database.py`, definimos uma `naming_convention` determinística para o PostgreSQL:
-- `pk_<tabela>` — Primary Key
-- `fk_<tabela>_<coluna>_<tabela_ref>` — Foreign Key
-- `uq_<tabela>_<coluna>` — Unique Constraint
-- `ck_<tabela>_<regra>` — Check Constraint (ex.: `confidence_score BETWEEN 0 AND 1`, `file_size_bytes > 0`)
-- `ix_<tabela>_<coluna>` — Índice
-
-### Estratégia de Índices Planejada (Fase 2)
-- **B-Tree simples/composto:** `plant_analyses (user_id, created_at DESC)` para histórico paginado por usuário.
-- **Índices parciais:** `plant_identifications (analysis_id) WHERE is_primary = TRUE` para busca imediata da identificação principal.
-- **GIN com `pg_trgm`:** `botanical_species` em `scientific_name` e `common_name` para buscas parciais e tolerantes a erros de digitação.
-- **GIN em `JSONB`:** apenas onde houver consultas por chaves internas (ex.: busca por sintomas/observações estruturadas), evitando índices desnecessários que penalizam escrita.
-
-### Armazenamento de Imagens (Fora do Banco)
-**Não armazenamos binários (`BYTEA` / Large Objects) no PostgreSQL.**
-- Arquivos são validados com Pillow e gravados em storage dedicado (filesystem local em desenvolvimento; Object Storage compatível com S3 em produção).
-- O PostgreSQL guarda apenas `storage_key`, `mime_type`, `file_size_bytes`, dimensões (`width_px`, `height_px`), `sha256_hash` (para integridade/deduplicação) e `image_role` (`leaf`, `whole_plant`, `soil`, `environment`).
-- **Justificativa:** mantém backups, vacuum, replicação e custo de armazenamento no Neon/PostgreSQL sob controle.
-
----
-
-## 5. Fluxo de Migrations (Alembic)
-
-Todas as alterações de schema são versionadas em `database/migrations/versions/`.
-
+Comandos de rotina:
 ```bash
 cd backend
-
-# 1. Ver revisão atual e histórico
-alembic heads
-alembic history --verbose
-
-# 2. Gerar e estudar o SQL puro antes de executar no banco
-alembic upgrade head --sql
-
-# 3. Aplicar migrations no banco configurado em DATABASE_TARGET
-alembic upgrade head
-
-# 4. Reverter a última migration (quando necessário em dev)
-alembic downgrade -1
+alembic current
+alembic upgrade head --sql   # Inspecionar SQL puro antes de aplicar
+alembic upgrade head         # Aplicar no PostgreSQL configurado em .env
 ```
-
-### Migration da Fase 1 (`0001_infra`)
-- `database/migrations/versions/20261217_0001_infra_infrastructure_bootstrap.py`
-- Habilita `pg_trgm` (extensão padrão PostgreSQL, suportada pelo Neon) e cria a função de trigger `public.set_updated_at()`.
-- Nenhuma tabela de domínio foi criada nesta fase — a modelagem física completa das 8 entidades será implementada e migrada na Fase 2.

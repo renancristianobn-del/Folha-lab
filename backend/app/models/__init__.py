@@ -1,10 +1,26 @@
-"""SQLAlchemy declarative base and shared column mixins.
-
-Domain tables (users, plant_analyses, plant_identifications, health_diagnostics,
-environmental_assessments, plant_images, botanical_species, ai_provider_logs)
-will be modeled and migrated starting in Phase 2.
-"""
+"""SQLAlchemy 2.0 declarative models for FolhaLab."""
 
 from app.core.database import Base
+from app.models.analysis import (
+    AIProviderLog,
+    EnvironmentalAssessment,
+    HealthDiagnostic,
+    PlantAnalysis,
+    PlantIdentification,
+    PlantImage,
+)
+from app.models.botanical import BotanicalSpecies
+from app.models.user import User, UserSession
 
-__all__ = ["Base"]
+__all__ = [
+    "AIProviderLog",
+    "Base",
+    "BotanicalSpecies",
+    "EnvironmentalAssessment",
+    "HealthDiagnostic",
+    "PlantAnalysis",
+    "PlantIdentification",
+    "PlantImage",
+    "User",
+    "UserSession",
+]

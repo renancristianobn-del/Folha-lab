@@ -15,7 +15,7 @@ def test_alembic_has_single_head_revision() -> None:
     alembic_cfg = Config(str(ALEMBIC_INI_PATH))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["0001_infra"]
+    assert heads == ["0003_auth_sessions"]
 
 
 def test_alembic_offline_upgrade_generates_expected_postgres_sql(
@@ -25,7 +25,23 @@ def test_alembic_offline_upgrade_generates_expected_postgres_sql(
     command.upgrade(alembic_cfg, "head", sql=True)
 
     generated_sql = capsys.readouterr().out
-    assert "CREATE EXTENSION IF NOT EXISTS pg_trgm;" in generated_sql
-    assert "CREATE OR REPLACE FUNCTION public.set_updated_at()" in generated_sql
-    assert "INSERT INTO alembic_version" in generated_sql
+    expected_snippets = [
+        "CREATE EXTENSION IF NOT EXISTS pg_trgm;",
+        "CREATE OR REPLACE FUNCTION public.set_updated_at()",
+        "CREATE TABLE users",
+        "CREATE TABLE botanical_species",
+        "CREATE TABLE plant_analyses",
+        "CREATE TABLE plant_images",
+        "CREATE TABLE plant_identifications",
+        "CREATE TABLE health_diagnostics",
+        "CREATE TABLE environmental_assessments",
+        "CREATE TABLE ai_provider_logs",
+        "CREATE TABLE user_sessions",
+        "ix_plant_analyses_user_created_at",
+        "ix_botanical_species_scientific_name_trgm",
+        "ix_user_sessions_user_id_active",
+        "0003_auth_sessions",
+    ]
+    for snippet in expected_snippets:
+        assert snippet in generated_sql
     assert ";;" not in generated_sql

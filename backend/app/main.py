@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.router import api_v1_router
 from app.core.config import Settings, get_settings
+from app.core.csrf import CSRFAndSecurityHeadersMiddleware
 from app.core.logging import configure_logging
 from app.schemas.health import ServiceInfoResponse
 
@@ -44,14 +45,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
 
     application.add_middleware(
+        CSRFAndSecurityHeadersMiddleware,
+        settings=active_settings,
+    )
+    application.add_middleware(
         CORSMiddleware,
         allow_origins=active_settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type"],
+        allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
     )
 
     application.include_router(api_v1_router, prefix=active_settings.api_v1_prefix)
+
+    if settings is not None:
+        application.dependency_overrides[get_settings] = lambda: settings
 
     @application.get("/", response_model=ServiceInfoResponse, tags=["Service"])
     def read_root() -> ServiceInfoResponse:

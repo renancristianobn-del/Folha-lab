@@ -79,8 +79,8 @@ Em vez de criar duas pastas de migrations (`backend/alembic/` e `database/migrat
 
 ## 5. Roadmap por Fases
 
-- **Fase 1 — Fundação (Atual):** monorepositório, FastAPI, Next.js + TypeScript, PostgreSQL local/Docker + Neon via env, SQLAlchemy 2.0, Alembic, primeira migration de infraestrutura, documentação base, `SQL_GUIDE.md` e testes iniciais.
-- **Fase 2 — Modelagem Relacional e Autenticação Própria:** migrations das 8 entidades planejadas, seeds, cadastro/login/logout com Argon2, controle de sessões/tokens e proteção de rotas.
-- **Fase 3 — Processamento de Imagens e Identificação Botânica:** validação e sanitização de uploads (Pillow), storage desacoplado, serviço isolado Pl@ntNet + enriquecimento taxonômico GBIF.
+- **Fase 1 — Fundação (Concluída):** monorepositório, FastAPI, Next.js + TypeScript, PostgreSQL local/Docker + Neon via env, SQLAlchemy 2.0, Alembic, migration `0001_infra`, documentação base, `SQL_GUIDE.md` e testes iniciais.
+- **Fase 2 — PostgreSQL, Modelagem Relacional e Autenticação (Concluída):** conexão validada com Neon PostgreSQL 18.7, migrations `0002_core_schema` (8 entidades de domínio) e `0003_auth_sessions` (`user_sessions`), autenticação própria com Argon2id, cookies HttpOnly, rotação de refresh token, rate limiting de login, isolamento de dados por usuário, páginas `/cadastro`, `/login` e `/conta` no Next.js e suíte de testes unitários e de integração.
+- **Fase 3 — Processamento de Imagens e Identificação Botânica (Próxima):** validação e sanitização de uploads (Pillow), storage desacoplado, serviço isolado Pl@ntNet + enriquecimento taxonômico GBIF.
 - **Fase 4 — Diagnóstico Multimodal e Análise Ambiental:** camada independente de IA (Gemini principal + Grok fallback), respostas estruturadas Pydantic, logs em `ai_provider_logs`, análise de solo e ambiente.
-- **Fase 5 — Interface Completa e Hardening:** landing page institucional completa, dashboard autenticado, histórico, perfil, rate limiting, observabilidade e deploy (Vercel + backend Python + Neon).
+- **Fase 5 — Interface Completa e Hardening:** landing page institucional completa, dashboard autenticado, histórico, perfil, observabilidade e deploy (Vercel + backend Python + Neon).
