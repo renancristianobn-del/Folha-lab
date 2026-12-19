@@ -697,7 +697,7 @@ def _execute_dual_upload_pipeline(
             quality_notes=quality_notes,
             scientific_knowledge_context="\n\n".join(rag_prompt_blocks) or None,
         )
-        ai_result = ai_orchestrator.analyze(ai_request)
+        ai_result = ai_orchestrator.analyze(ai_request, request_id=request_id)
         ai_ms = int((time.perf_counter() - ai_start) * 1000)
 
         for exec_log in ai_result.logs:

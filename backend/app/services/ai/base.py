@@ -2,9 +2,11 @@
 
 import json
 import re
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 from typing import Literal, Protocol
 
+import httpx
 from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
@@ -15,6 +17,40 @@ _SECRET_LIKE_RE = re.compile(
     r"(AIza[0-9A-Za-z_-]{20,}|xai-[0-9A-Za-z_-]{12,}|Bearer\s+\S+|key=[0-9A-Za-z_-]+)",
     re.IGNORECASE,
 )
+
+
+def build_http_timeout(read_timeout_seconds: float) -> httpx.Timeout:
+    """Build an explicit httpx.Timeout with bounded connect/write/pool limits."""
+    safe_read = max(2.0, float(read_timeout_seconds))
+    return httpx.Timeout(
+        connect=min(10.0, safe_read),
+        read=safe_read,
+        write=min(15.0, safe_read),
+        pool=min(10.0, safe_read),
+    )
+
+
+def parse_retry_after_header(headers: httpx.Headers | dict[str, str]) -> float | None:
+    """Parse HTTP Retry-After header (seconds or HTTP-date) into bounded seconds."""
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if not raw:
+        return None
+    raw_str = str(raw).strip()
+    try:
+        seconds = float(raw_str)
+        return max(0.0, min(60.0, seconds))
+    except ValueError:
+        pass
+    try:
+        from datetime import UTC, datetime
+
+        dt = parsedate_to_datetime(raw_str)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, min(60.0, delta))
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def sanitize_provider_error(raw_text: str | None, *, max_len: int = 160) -> str:

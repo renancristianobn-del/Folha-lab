@@ -149,8 +149,12 @@ class Settings(BaseSettings):
     xai_api_key: str | None = Field(default=None)
     ai_primary_provider: Literal["gemini", "grok"] = Field(default="gemini")
     ai_fallback_enabled: bool = Field(default=True)
-    ai_request_timeout_seconds: float = Field(default=25.0, ge=3.0, le=120.0)
-    ai_max_retries: int = Field(default=1, ge=0, le=5)
+    # Legacy shared timeout kept for backward compatibility; provider timeouts take precedence
+    ai_request_timeout_seconds: float = Field(default=45.0, ge=5.0, le=90.0)
+    ai_gemini_timeout_seconds: float = Field(default=45.0, ge=5.0, le=90.0)
+    ai_grok_timeout_seconds: float = Field(default=45.0, ge=5.0, le=90.0)
+    ai_orchestrator_timeout_seconds: float = Field(default=55.0, ge=10.0, le=95.0)
+    ai_max_retries: int = Field(default=1, ge=0, le=3)
     ai_max_output_tokens: int = Field(default=2200, ge=256, le=8192)
     ai_gemini_thinking_budget: int = Field(default=0, ge=-1, le=24576)
     ai_vision_max_dimension_px: int = Field(default=1024, ge=384, le=2048)
@@ -226,6 +230,13 @@ class Settings(BaseSettings):
                 raise ValueError(
                     "IMAGEKIT_URL_ENDPOINT deve ser uma URL valida iniciando com https:// ou http://."
                 )
+
+        max_provider_timeout = max(self.ai_gemini_timeout_seconds, self.ai_grok_timeout_seconds)
+        if self.ai_orchestrator_timeout_seconds < max_provider_timeout:
+            raise ValueError(
+                "AI_ORCHESTRATOR_TIMEOUT_SECONDS deve ser maior ou igual a "
+                "AI_GEMINI_TIMEOUT_SECONDS e AI_GROK_TIMEOUT_SECONDS."
+            )
 
         return self
 

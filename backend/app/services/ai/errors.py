@@ -24,6 +24,9 @@ class AIProviderError(Exception):
         retryable: bool = False,
         fallback_eligible: bool = False,
         latency_ms: int = 0,
+        http_status: int | None = None,
+        retry_after_seconds: float | None = None,
+        diagnostic_detail: str | None = None,
     ) -> None:
         super().__init__(message)
         self.provider = provider
@@ -33,3 +36,6 @@ class AIProviderError(Exception):
         self.retryable = retryable
         self.fallback_eligible = fallback_eligible
         self.latency_ms = max(0, latency_ms)
+        self.http_status = http_status
+        self.retry_after_seconds = retry_after_seconds
+        self.diagnostic_detail = diagnostic_detail

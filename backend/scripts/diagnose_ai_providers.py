@@ -85,8 +85,10 @@ def _run_provider_probe(name: str, provider, request: AIAnalysisRequest) -> dict
             "provider": exc.provider,
             "model": exc.model,
             "status": exc.status_for_log,
+            "http_status": exc.http_status,
             "latency_ms": exc.latency_ms,
             "error_category": exc.error_category,
+            "diagnostic_detail": exc.diagnostic_detail,
             "schema_valid": False,
         }
 
@@ -111,6 +113,12 @@ def main() -> None:
     grok = GrokProvider(settings)
 
     report: dict[str, object] = {
+        "timeout_config": {
+            "ai_gemini_timeout_seconds": settings.ai_gemini_timeout_seconds,
+            "ai_grok_timeout_seconds": settings.ai_grok_timeout_seconds,
+            "ai_orchestrator_timeout_seconds": settings.ai_orchestrator_timeout_seconds,
+            "ai_max_retries": settings.ai_max_retries,
+        },
         "gemini_independent": _run_provider_probe("gemini", gemini, req),
         "grok_independent": _run_provider_probe("grok", grok, req),
     }
@@ -140,18 +148,24 @@ def main() -> None:
             fallback_provider=grok,
             sleep_fn=lambda _: None,
         )
-        outcome = orch.analyze(req)
+        outcome = orch.analyze(req, request_id=f"probe-fallback-{uuid.uuid4().hex[:8]}")
         report["fallback_probe"] = {
             "used_fallback": outcome.used_fallback,
             "schema_valid": outcome.response is not None,
+            "total_latency_ms": outcome.total_latency_ms,
             "degraded_reason": outcome.degraded_reason,
             "logs": [
                 {
                     "provider": lg.provider,
                     "model": lg.model,
+                    "attempt": lg.attempt,
+                    "is_fallback": lg.is_fallback,
                     "status": lg.status,
+                    "http_status": lg.http_status,
                     "latency_ms": lg.latency_ms,
                     "error_category": lg.error_category,
+                    "schema_valid": lg.schema_valid,
+                    "diagnostic_detail": lg.diagnostic_detail,
                 }
                 for lg in outcome.logs
             ],

@@ -16,6 +16,8 @@ import httpx
 
 from app.core.config import Settings
 from app.services.ai.base import (
+    build_http_timeout,
+    parse_retry_after_header,
     parse_structured_ai_json,
     prepare_ai_vision_image,
     sanitize_provider_error,
@@ -39,10 +41,14 @@ class GrokProvider:
         self._api_key = (settings.xai_api_key or "").strip()
         self._model = settings.ai_model_grok.strip()
         self._base_url = settings.xai_base_url.rstrip("/")
-        self._timeout = settings.ai_request_timeout_seconds
+        self._timeout = settings.ai_grok_timeout_seconds
         self._max_output_tokens = settings.ai_max_output_tokens
         self._vision_max_dim = settings.ai_vision_max_dimension_px
         self._http_client = http_client
+
+    @property
+    def timeout_seconds(self) -> float:
+        return self._timeout
 
     @property
     def provider_name(self) -> Literal["gemini", "grok"]:
@@ -81,6 +87,8 @@ class GrokProvider:
     def analyze(
         self,
         request: AIAnalysisRequest,
+        *,
+        timeout_override: float | None = None,
     ) -> tuple[AIResponseSchema, AIUsageMetadata]:
         if not self._api_key:
             raise AIProviderError(
@@ -93,6 +101,12 @@ class GrokProvider:
                 fallback_eligible=False,
                 latency_ms=0,
             )
+
+        effective_timeout = (
+            min(self._timeout, timeout_override)
+            if timeout_override is not None
+            else self._timeout
+        )
 
         detail_bytes, detail_mime = prepare_ai_vision_image(
             request.image_bytes,
@@ -144,10 +158,16 @@ class GrokProvider:
         payload = self._build_payload(user_content, include_optional_controls=True)
 
         started = time.perf_counter()
-        response = self._post(endpoint, payload, headers, started)
+        response = self._post(
+            endpoint,
+            payload,
+            headers,
+            started,
+            timeout_seconds=effective_timeout,
+        )
 
-        # Safe compatibility retry: if xAI rejects optional parameters (e.g., response_format,
-        # temperature, or max_completion_tokens) with HTTP 400, retry once with minimal payload.
+        # Safe compatibility retry: ONLY when xAI explicitly reports an unsupported optional
+        # parameter (never blind retry on generic 400 validation, model, or image errors).
         if response.status_code == 400:
             err_detail = self._extract_error_detail(response)
             lowered = err_detail.lower()
@@ -180,7 +200,13 @@ class GrokProvider:
                     include_optional_controls=False,
                     include_max_completion_tokens=not drop_max_tokens,
                 )
-                response = self._post(endpoint, minimal_payload, headers, started)
+                response = self._post(
+                    endpoint,
+                    minimal_payload,
+                    headers,
+                    started,
+                    timeout_seconds=effective_timeout,
+                )
 
         elapsed = int((time.perf_counter() - started) * 1000)
         self._raise_for_http_status(response, elapsed)
@@ -223,9 +249,14 @@ class GrokProvider:
         payload: dict[str, object],
         headers: dict[str, str],
         started: float,
+        *,
+        timeout_seconds: float | None = None,
     ) -> httpx.Response:
+        effective_timeout = timeout_seconds if timeout_seconds is not None else self._timeout
         try:
-            client = self._http_client or httpx.Client(timeout=self._timeout)
+            client = self._http_client or httpx.Client(
+                timeout=build_http_timeout(effective_timeout)
+            )
             should_close = self._http_client is None
             try:
                 return client.post(endpoint, json=payload, headers=headers)
@@ -234,7 +265,12 @@ class GrokProvider:
                     client.close()
         except httpx.TimeoutException as exc:
             elapsed = int((time.perf_counter() - started) * 1000)
-            logger.warning("Grok timeout model=%s latency_ms=%d", self._model, elapsed)
+            logger.warning(
+                "Grok timeout model=%s timeout_s=%.1f latency_ms=%d",
+                self._model,
+                effective_timeout,
+                elapsed,
+            )
             raise AIProviderError(
                 "Timeout ao consultar o provedor Grok (xAI).",
                 provider=self.provider_name,
@@ -244,6 +280,7 @@ class GrokProvider:
                 retryable=True,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                diagnostic_detail=f"read_timeout_s={effective_timeout:.1f}",
             ) from exc
         except httpx.HTTPError as exc:
             elapsed = int((time.perf_counter() - started) * 1000)
@@ -275,15 +312,17 @@ class GrokProvider:
                 err_val = err_body.get("error")
                 if isinstance(err_val, dict):
                     parts.append(str(err_val.get("type") or ""))
+                    if err_val.get("param"):
+                        parts.append(f"param={err_val['param']}")
                     parts.append(str(err_val.get("message") or ""))
                 elif isinstance(err_val, str):
                     parts.append(err_val)
                 if err_body.get("message") and not parts:
                     parts.append(str(err_body["message"]))
-                return sanitize_provider_error(" ".join(p for p in parts if p))
+                return sanitize_provider_error(" ".join(p for p in parts if p), max_len=240)
         except ValueError:
             pass
-        return sanitize_provider_error(response.text)
+        return sanitize_provider_error(response.text, max_len=240)
 
     def _raise_for_http_status(self, response: httpx.Response, elapsed: int) -> None:
         status_code = response.status_code
@@ -294,10 +333,12 @@ class GrokProvider:
         lowered = detail.lower()
 
         if status_code == 429:
+            retry_after = parse_retry_after_header(response.headers)
             logger.warning(
-                "Grok HTTP 429 model=%s latency_ms=%d detail=%s",
+                "Grok HTTP 429 model=%s latency_ms=%d retry_after=%s detail=%s",
                 self._model,
                 elapsed,
+                retry_after,
                 detail,
             )
             raise AIProviderError(
@@ -309,6 +350,9 @@ class GrokProvider:
                 retryable=True,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                http_status=status_code,
+                retry_after_seconds=retry_after,
+                diagnostic_detail=detail,
             )
         if status_code in (401, 403):
             logger.warning(
@@ -327,6 +371,8 @@ class GrokProvider:
                 retryable=False,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
         if status_code == 404 or any(
             k in lowered for k in ("model not found", "does not exist", "invalid model")
@@ -347,6 +393,8 @@ class GrokProvider:
                 retryable=False,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
         if status_code in (400, 415):
             if status_code == 415 or any(
@@ -374,6 +422,8 @@ class GrokProvider:
                 retryable=False,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
         if status_code >= 500 or status_code == 408:
             logger.warning(
@@ -392,6 +442,8 @@ class GrokProvider:
                 retryable=True,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
         logger.warning(
             "Grok HTTP %d model=%s latency_ms=%d detail=%s",
@@ -409,6 +461,8 @@ class GrokProvider:
             retryable=False,
             fallback_eligible=False,
             latency_ms=elapsed,
+            http_status=status_code,
+            diagnostic_detail=detail,
         )
 
     def _extract_text(self, body: dict, elapsed: int) -> str:

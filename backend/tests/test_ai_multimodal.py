@@ -294,14 +294,13 @@ def test_orchestrator_falls_back_to_grok_on_gemini_timeout_with_retries() -> Non
     )
     outcome = orchestrator.analyze(_sample_request())
 
-    assert gemini_timeout.calls == 3  # 1 initial + 2 retries
-    assert len(slept) == 2
+    assert gemini_timeout.calls == 2  # Phase 7.10: 1 initial + at most 1 retry on timeout
+    assert len(slept) == 1
     assert grok_ok.calls == 1
     assert outcome.used_fallback is True
     assert outcome.response is not None
     assert outcome.usage is not None and outcome.usage.provider == "grok"
     assert [log.status for log in outcome.logs] == [
-        "timeout",
         "timeout",
         "timeout",
         "fallback_success",

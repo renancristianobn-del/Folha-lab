@@ -15,6 +15,8 @@ import httpx
 
 from app.core.config import Settings
 from app.services.ai.base import (
+    build_http_timeout,
+    parse_retry_after_header,
     parse_structured_ai_json,
     prepare_ai_vision_image,
     sanitize_provider_error,
@@ -38,11 +40,15 @@ class GeminiProvider:
         self._api_key = (settings.gemini_api_key or "").strip()
         self._model = settings.ai_model_gemini.strip()
         self._base_url = settings.gemini_base_url.rstrip("/")
-        self._timeout = settings.ai_request_timeout_seconds
+        self._timeout = settings.ai_gemini_timeout_seconds
         self._max_output_tokens = settings.ai_max_output_tokens
         self._thinking_budget = settings.ai_gemini_thinking_budget
         self._vision_max_dim = settings.ai_vision_max_dimension_px
         self._http_client = http_client
+
+    @property
+    def timeout_seconds(self) -> float:
+        return self._timeout
 
     @property
     def provider_name(self) -> Literal["gemini", "grok"]:
@@ -79,6 +85,8 @@ class GeminiProvider:
     def analyze(
         self,
         request: AIAnalysisRequest,
+        *,
+        timeout_override: float | None = None,
     ) -> tuple[AIResponseSchema, AIUsageMetadata]:
         if not self._api_key:
             raise AIProviderError(
@@ -91,6 +99,12 @@ class GeminiProvider:
                 fallback_eligible=False,
                 latency_ms=0,
             )
+
+        effective_timeout = (
+            min(self._timeout, timeout_override)
+            if timeout_override is not None
+            else self._timeout
+        )
 
         detail_bytes, detail_mime = prepare_ai_vision_image(
             request.image_bytes,
@@ -154,7 +168,13 @@ class GeminiProvider:
         payload = self._build_payload(user_parts, include_thinking_config=use_thinking)
 
         started = time.perf_counter()
-        response = self._post(endpoint, payload, headers, started)
+        response = self._post(
+            endpoint,
+            payload,
+            headers,
+            started,
+            timeout_seconds=effective_timeout,
+        )
 
         # If a custom Gemini model rejects thinkingConfig with HTTP 400, retry once without it
         if response.status_code == 400 and use_thinking:
@@ -166,7 +186,13 @@ class GeminiProvider:
                     self._model,
                 )
                 fallback_payload = self._build_payload(user_parts, include_thinking_config=False)
-                response = self._post(endpoint, fallback_payload, headers, started)
+                response = self._post(
+                    endpoint,
+                    fallback_payload,
+                    headers,
+                    started,
+                    timeout_seconds=effective_timeout,
+                )
 
         elapsed = int((time.perf_counter() - started) * 1000)
         self._raise_for_http_status(response, elapsed)
@@ -209,9 +235,14 @@ class GeminiProvider:
         payload: dict[str, object],
         headers: dict[str, str],
         started: float,
+        *,
+        timeout_seconds: float | None = None,
     ) -> httpx.Response:
+        effective_timeout = timeout_seconds if timeout_seconds is not None else self._timeout
         try:
-            client = self._http_client or httpx.Client(timeout=self._timeout)
+            client = self._http_client or httpx.Client(
+                timeout=build_http_timeout(effective_timeout)
+            )
             should_close = self._http_client is None
             try:
                 return client.post(endpoint, json=payload, headers=headers)
@@ -220,7 +251,12 @@ class GeminiProvider:
                     client.close()
         except httpx.TimeoutException as exc:
             elapsed = int((time.perf_counter() - started) * 1000)
-            logger.warning("Gemini timeout model=%s latency_ms=%d", self._model, elapsed)
+            logger.warning(
+                "Gemini timeout model=%s timeout_s=%.1f latency_ms=%d",
+                self._model,
+                effective_timeout,
+                elapsed,
+            )
             raise AIProviderError(
                 "Timeout ao consultar o provedor Gemini.",
                 provider=self.provider_name,
@@ -230,6 +266,7 @@ class GeminiProvider:
                 retryable=True,
                 fallback_eligible=True,
                 latency_ms=elapsed,
+                diagnostic_detail=f"read_timeout_s={effective_timeout:.1f}",
             ) from exc
         except httpx.HTTPError as exc:
             elapsed = int((time.perf_counter() - started) * 1000)
@@ -278,10 +315,12 @@ class GeminiProvider:
 
         if status_code == 429:
             category = "rate_limited"
+            retry_after = parse_retry_after_header(response.headers)
             logger.warning(
-                "Gemini HTTP 429 model=%s latency_ms=%d detail=%s",
+                "Gemini HTTP 429 model=%s latency_ms=%d retry_after=%s detail=%s",
                 self._model,
                 elapsed,
+                retry_after,
                 detail,
             )
             raise AIProviderError(
@@ -293,6 +332,9 @@ class GeminiProvider:
                 retryable=True,
                 fallback_eligible=True,
                 latency_ms=elapsed,
+                http_status=status_code,
+                retry_after_seconds=retry_after,
+                diagnostic_detail=detail,
             )
         if status_code in (401, 403):
             logger.warning(
@@ -311,6 +353,8 @@ class GeminiProvider:
                 retryable=False,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
         if status_code == 404 or "not found" in lowered or (
             "model" in lowered and "exist" in lowered
@@ -331,6 +375,8 @@ class GeminiProvider:
                 retryable=False,
                 fallback_eligible=True,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
         if status_code == 400:
             is_image_err = any(k in lowered for k in ("image", "mime", "inline_data", "unable to"))
@@ -351,6 +397,8 @@ class GeminiProvider:
                 retryable=False,
                 fallback_eligible=False,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
         if status_code >= 500 or status_code == 408:
             logger.warning(
@@ -369,6 +417,8 @@ class GeminiProvider:
                 retryable=True,
                 fallback_eligible=True,
                 latency_ms=elapsed,
+                http_status=status_code,
+                diagnostic_detail=detail,
             )
 
         logger.warning(
@@ -387,6 +437,8 @@ class GeminiProvider:
             retryable=False,
             fallback_eligible=False,
             latency_ms=elapsed,
+            http_status=status_code,
+            diagnostic_detail=detail,
         )
 
     def _extract_text(self, body: dict, elapsed: int) -> str:

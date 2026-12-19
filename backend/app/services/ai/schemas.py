@@ -233,6 +233,11 @@ class AIExecutionLog:
     status: Literal["success", "fallback_success", "error", "timeout", "rate_limited"]
     latency_ms: int
     error_category: str | None = None
+    attempt: int = 1
+    is_fallback: bool = False
+    http_status: int | None = None
+    schema_valid: bool = False
+    diagnostic_detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -244,3 +249,5 @@ class AIOrchestrationResult:
     logs: list[AIExecutionLog] = field(default_factory=list)
     used_fallback: bool = False
     degraded_reason: str | None = None
+    total_latency_ms: int = 0
+    request_id: str | None = None
