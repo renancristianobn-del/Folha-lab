@@ -8,14 +8,36 @@ import type {
   UserProfile,
 } from "@/types/auth";
 
+export type ApiErrorKind =
+  | "network"
+  | "timeout"
+  | "auth"
+  | "csrf"
+  | "validation"
+  | "storage"
+  | "rate_limit"
+  | "server";
+
 export class ApiClientError extends Error {
   readonly status: number;
+  readonly kind: ApiErrorKind;
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, kind?: ApiErrorKind) {
     super(message);
     this.name = "ApiClientError";
     this.status = status;
+    this.kind = kind ?? classifyHttpStatus(status);
   }
+}
+
+export function classifyHttpStatus(status: number): ApiErrorKind {
+  if (status === 401) return "auth";
+  if (status === 403) return "csrf";
+  if (status === 400 || status === 413 || status === 422) return "validation";
+  if (status === 429) return "rate_limit";
+  if (status === 502) return "storage";
+  if (status >= 500) return "server";
+  return "server";
 }
 
 async function parseErrorMessage(response: Response): Promise<string> {

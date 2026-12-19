@@ -1,6 +1,8 @@
 """Protected plant analyses endpoints: stats, secure upload, botanical ID, history, and media."""
 
 import contextlib
+import logging
+import time
 import uuid
 from typing import Literal
 
@@ -11,6 +13,7 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Request,
     Response,
     UploadFile,
     status,
@@ -48,6 +51,8 @@ from app.services.image_processing.validator import (
     validate_and_normalize_image,
 )
 
+logger = logging.getLogger("folhalab.analyses")
+
 router = APIRouter(prefix="/analyses", tags=["Plant Analyses"])
 
 AllowedImageType = Literal[
@@ -64,7 +69,14 @@ AllowedImageType = Literal[
 
 def get_storage(settings: Settings = Depends(get_settings)) -> StorageBackend:
     """Dependency returning the configured decoupled storage backend."""
-    return get_storage_backend(settings)
+    try:
+        return get_storage_backend(settings)
+    except StorageError as exc:
+        logger.error("Storage backend initialization failed (%s)", type(exc).__name__)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Servico de armazenamento de imagens temporariamente indisponivel.",
+        ) from exc
 
 
 def get_botanical_service(
@@ -244,30 +256,21 @@ def create_analysis(
     return _to_analysis_response(created, api_prefix=settings.api_v1_prefix)
 
 
-@router.post(
-    "/upload",
-    response_model=PlantAnalysisDetailResponse,
-    status_code=status.HTTP_201_CREATED,
-    summary="Enviar fotografia segura para identificacao botanica e triagem visual",
-)
-async def upload_and_analyze_plant(
-    file: UploadFile = File(...),
-    image_type: AllowedImageType = Form(default="leaf"),
-    current_user: UserRecord = Depends(get_current_user),
-    db: Session = Depends(get_db_session),
-    settings: Settings = Depends(get_settings),
-    storage: StorageBackend = Depends(get_storage),
-    botanical_service: BotanicalIdentificationService = Depends(get_botanical_service),
-    ai_orchestrator: AIOrchestrator = Depends(get_ai_orchestrator),
+def _execute_upload_pipeline(
+    *,
+    request_id: str,
+    raw_bytes: bytes,
+    image_type: AllowedImageType,
+    current_user: UserRecord,
+    db: Session,
+    settings: Settings,
+    storage: StorageBackend,
+    botanical_service: BotanicalIdentificationService,
+    ai_orchestrator: AIOrchestrator,
 ) -> PlantAnalysisDetailResponse:
-    """Validate & normalize uploaded photo, store outside DB, identify species, and persist."""
+    """Run CPU/blocking Pillow, storage, botanical ID, AI, and DB persistence in worker thread."""
+    pipeline_start = time.perf_counter()
     max_bytes = settings.max_upload_size_bytes
-    raw_bytes = await file.read(max_bytes + 1)
-    if len(raw_bytes) > max_bytes:
-        raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"A imagem excede o limite maximo de {settings.max_upload_size_mb} MB.",
-        )
 
     try:
         processed = validate_and_normalize_image(
@@ -277,6 +280,12 @@ async def upload_and_analyze_plant(
             max_pixels=settings.max_image_pixels,
         )
     except ImageValidationError as exc:
+        logger.info(
+            "Upload validation rejected request_id=%s user_id=%s bytes=%d",
+            request_id,
+            current_user.id,
+            len(raw_bytes),
+        )
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
@@ -293,6 +302,7 @@ async def upload_and_analyze_plant(
         image_id=processed.image_id,
     )
 
+    storage_start = time.perf_counter()
     try:
         stored = storage.save(
             processed.content,
@@ -301,10 +311,32 @@ async def upload_and_analyze_plant(
         )
     except StorageError as exc:
         db.rollback()
+        logger.error(
+            "Image storage failed request_id=%s analysis_id=%s user_id=%s backend=%s error=%s",
+            request_id,
+            analysis.id,
+            current_user.id,
+            settings.storage_backend,
+            type(exc).__name__,
+        )
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Nao foi possivel armazenar a imagem com seguranca.",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=(
+                "Nao foi possivel armazenar a imagem no servico externo de armazenamento. "
+                "Tente novamente em instantes."
+            ),
         ) from exc
+
+    storage_ms = int((time.perf_counter() - storage_start) * 1000)
+    logger.info(
+        "Image stored request_id=%s analysis_id=%s user_id=%s backend=%s bytes=%d latency_ms=%d",
+        request_id,
+        analysis.id,
+        current_user.id,
+        settings.storage_backend,
+        stored.file_size,
+        storage_ms,
+    )
 
     try:
         botanical_repository.insert_plant_image(
@@ -317,6 +349,7 @@ async def upload_and_analyze_plant(
             file_size=stored.file_size,
         )
 
+        botanical_start = time.perf_counter()
         identification = botanical_service.run_identification(
             db,
             analysis_id=analysis.id,
@@ -324,7 +357,9 @@ async def upload_and_analyze_plant(
             mime_type=processed.mime_type,
             image_type=image_type,
         )
+        botanical_ms = int((time.perf_counter() - botanical_start) * 1000)
 
+        ai_start = time.perf_counter()
         ai_request = AIAnalysisRequest(
             image_bytes=processed.content,
             mime_type=processed.mime_type,  # type: ignore[arg-type]
@@ -339,6 +374,7 @@ async def upload_and_analyze_plant(
             ),
         )
         ai_result = ai_orchestrator.analyze(ai_request)
+        ai_ms = int((time.perf_counter() - ai_start) * 1000)
 
         for exec_log in ai_result.logs:
             botanical_repository.insert_ai_provider_log(
@@ -412,11 +448,43 @@ async def upload_and_analyze_plant(
             confidence_score=identification.confidence_score,
         )
         db.commit()
-    except Exception:
+    except HTTPException:
         db.rollback()
         with contextlib.suppress(StorageError):
             storage.delete(stored.storage_path)
         raise
+    except Exception as exc:
+        db.rollback()
+        with contextlib.suppress(StorageError):
+            storage.delete(stored.storage_path)
+        logger.error(
+            "Analysis pipeline failure request_id=%s analysis_id=%s user_id=%s error=%s",
+            request_id,
+            analysis.id,
+            current_user.id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=(
+                "Erro interno ao processar ou persistir a analise botanica. "
+                f"Codigo de rastreamento: {request_id}."
+            ),
+        ) from exc
+
+    total_ms = int((time.perf_counter() - pipeline_start) * 1000)
+    logger.info(
+        "Analysis completed request_id=%s analysis_id=%s user_id=%s status=%s "
+        "ai_fallback=%s botanical_ms=%d ai_ms=%d total_ms=%d",
+        request_id,
+        analysis.id,
+        current_user.id,
+        identification.status,
+        ai_result.used_fallback,
+        botanical_ms,
+        ai_ms,
+        total_ms,
+    )
 
     detail = analysis_repository.get_analysis_detail_for_user(
         db,
@@ -428,6 +496,52 @@ async def upload_and_analyze_plant(
         detail,
         api_prefix=settings.api_v1_prefix,
         notice=identification.notice,
+    )
+
+
+@router.post(
+    "/upload",
+    response_model=PlantAnalysisDetailResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Enviar fotografia segura para identificacao botanica e triagem visual",
+)
+def upload_and_analyze_plant(
+    request: Request,
+    file: UploadFile = File(...),
+    image_type: AllowedImageType = Form(default="leaf"),
+    current_user: UserRecord = Depends(get_current_user),
+    db: Session = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+    storage: StorageBackend = Depends(get_storage),
+    botanical_service: BotanicalIdentificationService = Depends(get_botanical_service),
+    ai_orchestrator: AIOrchestrator = Depends(get_ai_orchestrator),
+) -> PlantAnalysisDetailResponse:
+    """Validate & normalize uploaded photo, store outside DB, identify species, and persist.
+
+    Declared as a synchronous endpoint so FastAPI runs the entire upload, Pillow, storage,
+    botanical, AI, and SQLAlchemy Session lifecycle inside a single worker thread—keeping
+    the asyncio event loop responsive without sharing a SQLAlchemy Session across threads.
+    """
+    request_id = getattr(request.state, "request_id", uuid.uuid4().hex)
+    max_bytes = settings.max_upload_size_bytes
+    file.file.seek(0)
+    raw_bytes = file.file.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=f"A imagem excede o limite maximo de {settings.max_upload_size_mb} MB.",
+        )
+
+    return _execute_upload_pipeline(
+        request_id=request_id,
+        raw_bytes=raw_bytes,
+        image_type=image_type,
+        current_user=current_user,
+        db=db,
+        settings=settings,
+        storage=storage,
+        botanical_service=botanical_service,
+        ai_orchestrator=ai_orchestrator,
     )
 
 

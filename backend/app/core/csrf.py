@@ -8,6 +8,9 @@ using three complementary checks recommended by OWASP:
    HTML forms cannot forge mutating requests even across subdomains.
 """
 
+import logging
+import re
+import uuid
 from urllib.parse import urlsplit
 
 from fastapi import status
@@ -18,9 +21,12 @@ from starlette.responses import JSONResponse, Response
 from app.core.config import Settings
 from app.core.security import ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME
 
+logger = logging.getLogger("folhalab.http")
+
 MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 CSRF_HEADER_NAME = "x-requested-with"
 CSRF_HEADER_VALUE = "xmlhttprequest"
+_SAFE_REQUEST_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{8,64}\Z")
 
 
 def _normalize_origin(raw_url: str) -> str | None:
@@ -86,6 +92,12 @@ class CSRFAndSecurityHeadersMiddleware(BaseHTTPMiddleware):
         return None
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        incoming_id = request.headers.get("x-request-id", "").strip()
+        request_id = (
+            incoming_id if _SAFE_REQUEST_ID_RE.fullmatch(incoming_id) else uuid.uuid4().hex
+        )
+        request.state.request_id = request_id
+
         csrf_error = self._validate_csrf(request)
         if csrf_error is not None:
             response: Response = JSONResponse(
@@ -93,8 +105,29 @@ class CSRFAndSecurityHeadersMiddleware(BaseHTTPMiddleware):
                 content={"detail": csrf_error},
             )
         else:
-            response = await call_next(request)
+            try:
+                response = await call_next(request)
+            except Exception as exc:
+                # Returning JSONResponse INSIDE CORSMiddleware guarantees cross-origin browsers
+                # receive Access-Control-Allow-Origin instead of a misleading network/CORS error.
+                logger.error(
+                    "Unhandled exception request_id=%s method=%s path=%s error=%s",
+                    request_id,
+                    request.method,
+                    request.url.path,
+                    type(exc).__name__,
+                )
+                response = JSONResponse(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    content={
+                        "detail": (
+                            "Erro interno inesperado ao processar a requisicao. "
+                            f"Codigo de rastreamento: {request_id}."
+                        )
+                    },
+                )
 
+        response.headers.setdefault("X-Request-ID", request_id)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")

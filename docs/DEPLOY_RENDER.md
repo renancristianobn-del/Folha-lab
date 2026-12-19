@@ -63,8 +63,8 @@ Este documento descreve a configuração real de produção do **FolhaLab** e a 
 | `AI_FALLBACK_ENABLED` | Opcional | `true` |
 | `AI_MODEL_GEMINI` | Opcional | `gemini-3.8-flash` |
 | `AI_MODEL_GROK` | Opcional | `grok-4.7` |
-| `AI_REQUEST_TIMEOUT_SECONDS` | Opcional | `25` |
-| `AI_MAX_RETRIES` | Opcional | `2` |
+| `AI_REQUEST_TIMEOUT_SECONDS` | Opcional | `15` *(mantém o pior caso com fallback abaixo do limite do proxy Render)* |
+| `AI_MAX_RETRIES` | Opcional | `1` |
 | `AI_MAX_OUTPUT_TOKENS` | Opcional | `1200` |
 
 ### C. Variáveis Exclusivas da Render — ImageKit (Armazenamento Externo Oficial)

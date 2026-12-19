@@ -16,6 +16,7 @@ import { uploadPlantAnalysis } from "@/services/analyses";
 import type { AnalysisImageType, PlantAnalysisDetail } from "@/types/analysis";
 
 const ALLOWED_CLIENT_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+const ALLOWED_CLIENT_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
 const MAX_CLIENT_SIZE_BYTES = 10 * 1024 * 1024;
 
 const IMAGE_TYPE_OPTIONS: Array<{ value: AnalysisImageType; label: string }> = [
@@ -41,6 +42,7 @@ interface NewAnalysisPanelProps {
 
 export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const isSubmittingRef = useRef(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [imageType, setImageType] = useState<AnalysisImageType>("leaf");
@@ -63,7 +65,11 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
 
     if (!file) return;
 
-    if (!ALLOWED_CLIENT_TYPES.has(file.type)) {
+    const hasAllowedType = file.type
+      ? ALLOWED_CLIENT_TYPES.has(file.type)
+      : ALLOWED_CLIENT_EXTENSIONS.test(file.name);
+
+    if (!hasAllowedType) {
       setValidationError("Formato não suportado. Selecione uma imagem JPEG, PNG ou WebP.");
       return;
     }
@@ -108,11 +114,15 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (isSubmittingRef.current) {
+      return;
+    }
     if (!selectedFile) {
       setValidationError("Selecione uma fotografia antes de iniciar a análise.");
       return;
     }
 
+    isSubmittingRef.current = true;
     setIsUploading(true);
     setUploadError(null);
     try {
@@ -122,12 +132,15 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
     } catch (err) {
       if (err instanceof ApiClientError) {
         setUploadError(err.message);
+      } else if (err instanceof Error && err.message.trim()) {
+        setUploadError(`Falha inesperada ao enviar a imagem: ${err.message}`);
       } else {
         setUploadError(
-          "Não foi possível conectar ao servidor do FolhaLab para processar a imagem."
+          "Falha inesperada ao processar a solicitação. Recarregue a página e tente novamente."
         );
       }
     } finally {
+      isSubmittingRef.current = false;
       setIsUploading(false);
     }
   }
