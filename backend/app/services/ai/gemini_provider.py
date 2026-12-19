@@ -61,24 +61,48 @@ class GeminiProvider:
                 latency_ms=0,
             )
 
-        encoded_image = base64.b64encode(request.image_bytes).decode("ascii")
+        encoded_detail = base64.b64encode(request.image_bytes).decode("ascii")
         endpoint = f"{self._base_url}/models/{self._model}:generateContent"
+
+        user_parts: list[dict[str, object]] = [{"text": build_user_prompt(request)}]
+        if request.overview_image_bytes is not None and request.overview_mime_type is not None:
+            encoded_overview = base64.b64encode(request.overview_image_bytes).decode("ascii")
+            user_parts.extend(
+                [
+                    {"text": "FOTOGRAFIA A — DETALHAMENTO (folhas, nervuras, margens, sintomas):"},
+                    {
+                        "inline_data": {
+                            "mime_type": request.mime_type,
+                            "data": encoded_detail,
+                        }
+                    },
+                    {
+                        "text": (
+                            "FOTOGRAFIA B — VISÃO GERAL (planta inteira, porte, disposição "
+                            "foliar, substrato e ambiente):"
+                        )
+                    },
+                    {
+                        "inline_data": {
+                            "mime_type": request.overview_mime_type,
+                            "data": encoded_overview,
+                        }
+                    },
+                ]
+            )
+        else:
+            user_parts.append(
+                {
+                    "inline_data": {
+                        "mime_type": request.mime_type,
+                        "data": encoded_detail,
+                    }
+                }
+            )
+
         payload = {
             "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTIONS}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"text": build_user_prompt(request)},
-                        {
-                            "inline_data": {
-                                "mime_type": request.mime_type,
-                                "data": encoded_image,
-                            }
-                        },
-                    ],
-                }
-            ],
+            "contents": [{"role": "user", "parts": user_parts}],
             "generationConfig": {
                 "temperature": 0.2,
                 "maxOutputTokens": self._max_output_tokens,

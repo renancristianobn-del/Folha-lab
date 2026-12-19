@@ -29,6 +29,7 @@ def get_health(settings: Settings = Depends(get_settings)) -> HealthResponse:
         version=settings.app_version,
         environment=settings.app_env,
         database_target=settings.database_target,
+        upload_contract="dual_photo_v2",
         timestamp=datetime.now(UTC),
     )
 

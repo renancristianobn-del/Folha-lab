@@ -131,6 +131,17 @@ class Settings(BaseSettings):
     gbif_base_url: str = Field(default="https://api.gbif.org/v1")
     botanical_http_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
     botanical_min_confidence: float = Field(default=0.35, ge=0.05, le=0.95)
+    botanical_high_confidence_threshold: float = Field(default=0.70, ge=0.40, le=0.98)
+    botanical_min_margin: float = Field(default=0.12, ge=0.02, le=0.50)
+
+    # Scientific botanical knowledge (RAG: PubMed E-utilities + optional EPPO + curated catalog)
+    rag_enabled: bool = Field(default=True)
+    rag_http_timeout_seconds: float = Field(default=6.0, ge=2.0, le=20.0)
+    rag_cache_ttl_days: int = Field(default=30, ge=1, le=180)
+    pubmed_base_url: str = Field(default="https://eutils.ncbi.nlm.nih.gov/entrez/eutils")
+    ncbi_api_key: str | None = Field(default=None)
+    eppo_base_url: str = Field(default="https://data.eppo.int/api/rest/1.0")
+    eppo_api_token: str | None = Field(default=None)
 
     # Multimodal AI providers (Gemini primary + Grok/xAI fallback)
     # Official model IDs verified on 2026-12-18 via ai.google.dev & docs.x.ai
@@ -140,7 +151,7 @@ class Settings(BaseSettings):
     ai_fallback_enabled: bool = Field(default=True)
     ai_request_timeout_seconds: float = Field(default=15.0, ge=3.0, le=120.0)
     ai_max_retries: int = Field(default=1, ge=0, le=5)
-    ai_max_output_tokens: int = Field(default=1200, ge=256, le=4096)
+    ai_max_output_tokens: int = Field(default=2200, ge=256, le=8192)
     ai_model_gemini: str = Field(default="gemini-3.8-flash")
     ai_model_grok: str = Field(default="grok-4.7")
     gemini_base_url: str = Field(default="https://generativelanguage.googleapis.com/v1beta")

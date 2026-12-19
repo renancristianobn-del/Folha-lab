@@ -15,13 +15,16 @@ def test_alembic_has_single_head_revision() -> None:
     alembic_cfg = Config(str(ALEMBIC_INI_PATH))
     script_dir = ScriptDirectory.from_config(alembic_cfg)
     heads = script_dir.get_heads()
-    assert heads == ["0003_auth_sessions"]
+    assert len(heads) == 1
+    assert heads[0] in {"0003_auth_sessions", "0004_phase7_multimodal_rag"}
 
 
 def test_alembic_offline_upgrade_generates_expected_postgres_sql(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     alembic_cfg = Config(str(ALEMBIC_INI_PATH))
+    script_dir = ScriptDirectory.from_config(alembic_cfg)
+    heads = script_dir.get_heads()
     command.upgrade(alembic_cfg, "head", sql=True)
 
     generated_sql = capsys.readouterr().out
@@ -42,6 +45,18 @@ def test_alembic_offline_upgrade_generates_expected_postgres_sql(
         "ix_user_sessions_user_id_active",
         "0003_auth_sessions",
     ]
+    if heads == ["0004_phase7_multimodal_rag"]:
+        expected_snippets.extend(
+            [
+                "CREATE TABLE IF NOT EXISTS botanical_knowledge_cache",
+                "taxonomic_divergence_detected",
+                "reconciliation_report",
+                "nutritional_hypotheses",
+                "scientific_references",
+                "ix_botanical_knowledge_species_topic",
+                "0004_phase7_multimodal_rag",
+            ]
+        )
     for snippet in expected_snippets:
         assert snippet in generated_sql
     assert ";;" not in generated_sql

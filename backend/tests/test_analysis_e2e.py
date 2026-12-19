@@ -1,13 +1,15 @@
-"""End-to-end and regression tests for the FolhaLab photographic analysis pipeline.
+"""End-to-end and regression tests for the FolhaLab Phase 7 dual-photo analysis pipeline.
 
 Covers:
 - Unhandled server exceptions preserving CORS headers (`Access-Control-Allow-Origin`) and
   `X-Request-ID` so cross-origin browsers never misclassify 500s as connection failures.
-- Full E2E upload flow with cookie auth + cross-site CSRF headers + Pillow EXIF stripping +
-  ImageKit private upload + Pl@ntNet/GBIF + Gemini (and Grok fallback) + authenticated image read.
-- StorageError -> 502 with CORS headers and rollback.
-- Post-upload persistence failure -> DB rollback + orphaned ImageKit delete + 500 JSON with CORS.
-- Corrupted image -> 422 with CORS headers before touching external storage.
+- Mandatory dual-photo validation (`detail_image` + `overview_image`) and low-quality photo gate.
+- Full E2E dual-photo upload with cookie auth + cross-site CSRF headers + Pillow EXIF stripping +
+  ImageKit private upload (2 files) + Pl@ntNet/GBIF reconciliation + species-conditioned curated
+  RAG + Grok fallback + authenticated image read & cross-user isolation for both photos.
+- `Idempotency-Key` deduplication preventing duplicate uploads on retry.
+- StorageError -> 502 with CORS headers and atomic rollback cleanup.
+- Post-upload persistence failure -> DB rollback + orphaned ImageKit delete (both files) + 500 JSON.
 """
 
 from __future__ import annotations
@@ -23,12 +25,13 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from imagekitio import ImageKit
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from app.api.dependencies import get_current_user
 from app.api.v1.endpoints.analyses import (
     get_ai_orchestrator,
     get_botanical_service,
+    get_knowledge_service,
     get_storage,
 )
 from app.core.config import Settings
@@ -43,19 +46,40 @@ from app.services.ai.errors import AIProviderError
 from app.services.ai.orchestrator import AIOrchestrator
 from app.services.ai.schemas import AIAnalysisRequest, AIResponseSchema, AIUsageMetadata
 from app.services.botanical.identification_service import ConsolidatedIdentification
+from app.services.botanical.reconciliation_service import TaxonomicReconciliationReport
 from app.services.image_processing.storage import StorageError
 from app.services.imagekit_storage import ImageKitStorage
+from app.services.knowledge.knowledge_service import BotanicalKnowledgeService
 
 VERCEL_ORIGIN = "https://folha-lab.vercel.app"
 FAKE_IK_PRIVATE_KEY = "private_e2e_test_key_never_logged_123456"
 
 
-def _make_jpeg_with_exif() -> bytes:
+def _make_textured_leaf_jpeg_with_exif(*, seed_offset: int = 0) -> bytes:
+    """Create a sharp, well-lit, green-foliage 640x640 JPEG with EXIF so quality checks pass."""
+    img = Image.new("RGB", (640, 640), color=(68, 128, 72))
+    draw = ImageDraw.Draw(img)
+    # Draw crisp leaf blades, midribs, and secondary veins for strong edge/sharpness metrics
+    for x in range(40, 600, 32):
+        draw.line([(x, 30), (x + 12, 610)], fill=(28, 92, 42), width=3)
+    for y in range(40, 600, 28):
+        draw.line([(30, y), (610, y + 10)], fill=(115, 178, 92), width=2)
+    draw.ellipse(
+        [100 + seed_offset, 100, 540 - seed_offset, 540],
+        outline=(22, 74, 34),
+        width=5,
+    )
     buf = BytesIO()
-    img = Image.new("RGB", (220, 180), color=(42, 130, 74))
     exif = img.getexif()
     exif[0x010F] = "TestCamera"
-    img.save(buf, format="JPEG", exif=exif.tobytes())
+    img.save(buf, format="JPEG", quality=92, exif=exif.tobytes())
+    return buf.getvalue()
+
+
+def _make_dark_blurry_jpeg() -> bytes:
+    """Create a tiny dark flat JPEG that MUST fail the Phase 7 quality gate (422)."""
+    buf = BytesIO()
+    Image.new("RGB", (200, 200), color=(8, 8, 8)).save(buf, format="JPEG")
     return buf.getvalue()
 
 
@@ -65,31 +89,95 @@ def _sample_ai_response() -> AIResponseSchema:
             "is_inconclusive": False,
             "general_health": "mild_stress",
             "confidence_level": "medium",
-            "visual_observations": ["Leve amarelamento nas bordas de duas folhas visiveis."],
+            "morphological_profile": {
+                "leaf_shape": "Folhas obovadas em roseta basal aparente",
+                "coloration": "Verde-claro uniforme com leve variação marginal",
+                "visual_texture": "Superfície levemente enrugada visível no detalhamento",
+                "venation": "Nervura central evidente com ramificações finas",
+                "margins": "Margens levemente onduladas sem necrose extensa",
+                "leaf_arrangement": "Disposição em roseta jovem",
+                "plant_structure": "Porte herbáceo rasteiro em estádio inicial",
+                "apparent_growth_stage": "Plântula / estádio vegetativo inicial",
+                "cross_photo_compatibility": "Fotografias A e B compatíveis entre si.",
+            },
+            "visual_observations": [
+                "Leve amarelamento discreto nas bordas de duas folhas mais velhas "
+                "visíveis na Fotografia A."
+            ],
             "hypotheses": [
                 {
                     "category": "estresse_hidrico_ou_luminoso",
-                    "label": "Possivel variacao de luminosidade ou umidade do substrato",
+                    "label": (
+                        "Possível variação de luminosidade ou umidade superficial "
+                        "do substrato"
+                    ),
                     "certainty": "hipotese_visual_nao_confirmada",
+                    "qualitative_confidence": "medium",
+                    "supporting_symptoms": ["Amarelamento discreto em bordas foliares basais."],
+                    "non_matching_symptoms": ["Ausência de murcha generalizada na Fotografia B."],
+                    "other_possible_causes": ["Aclimatação inicial após transplante."],
+                    "confirmation_method": (
+                        "Avaliar umidade do substrato ao toque em 3 cm e monitorar insolação."
+                    ),
+                    "reference_ids": ["CURATED-LACTUCA-01"],
+                }
+            ],
+            "nutritional_hypotheses": [
+                {
+                    "nutrient": "Nitrogênio (N)",
+                    "leaf_age_affected": "Folhas mais velhas",
+                    "symptom_pattern": "Clorose marginal discreta em folhas basais.",
+                    "status": "hypothesis",
+                    "qualitative_confidence": "low",
+                    "supporting_symptoms": ["Clorose discreta em folhas basais."],
+                    "non_matching_symptoms": [
+                        "Folhas jovens permanecem verde-claras sem estagnação evidente."
+                    ],
+                    "confirmation_method": (
+                        "Análise química de solo/substrato ou análise foliar em laboratório."
+                    ),
+                    "reference_ids": ["CURATED-LACTUCA-02"],
+                }
+            ],
+            "alternative_hypotheses": [
+                {
+                    "cause": "Aclimatação juvenil pós-germinação",
+                    "rationale": (
+                        "Variação natural de pigmentação em estádio inicial "
+                        "de desenvolvimento."
+                    ),
+                    "qualitative_confidence": "medium",
                 }
             ],
             "water_stress_indicators": {
                 "assessment": "mild_visual_variation_unconfirmed",
                 "visual_note": "Verifique fisicamente o substrato antes de ajustar a rega.",
             },
-            "recommendations": ["Mantenha luz indireta difusa e inspecione o substrato ao toque."],
+            "recommendations": [
+                "Acompanhe a evolução das folhas novas nos próximos 5 a 7 dias "
+                "sob luz natural adequada."
+            ],
             "environment": {
-                "lighting_assessment": "Iluminacao indireta aparente",
-                "drainage_assessment": "Nao verificavel apenas por foto",
-                "apparent_soil_characteristics": {"surface_texture": "substrato escuro aparente"},
-                "growth_space_note": "Vaso de porte medio.",
-                "cultivation_recommendations": ["Confirmar drenagem livre no fundo do vaso."],
+                "lighting_assessment": "Iluminação difusa aparente no canteiro",
+                "drainage_assessment": "Não verificável apenas pela fotografia",
+                "apparent_soil_characteristics": {
+                    "surface_texture": "substrato escuro superficial aparente",
+                    "compaction_signs": "não verificável com segurança",
+                },
+                "growth_space_note": "Espaçamento inicial moderado entre plântulas.",
+                "cultivation_recommendations": [
+                    "Confirmar drenagem livre no recipiente antes de ajustar a frequência de rega."
+                ],
             },
             "limitations": (
-                "Avaliacao baseada exclusivamente na fotografia; nao mede pH, umidade real "
-                "ou composicao quimica do solo."
+                "Avaliação baseada exclusivamente nas fotografias; não mede pH, umidade real, "
+                "salinidade ou teores de nutrientes do solo."
             ),
-            "unverifiable_factors": ["pH do solo", "umidade real interna"],
+            "unverifiable_factors": [
+                "pH do solo",
+                "umidade real nas camadas profundas do substrato",
+                "teor químico de nutrientes",
+            ],
         }
     )
 
@@ -203,7 +291,7 @@ def test_unhandled_server_exception_preserves_cors_and_request_id() -> None:
     assert "injected" not in safe_id
 
 
-def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read(
+def test_full_e2e_dual_upload_reconciliation_rag_grok_fallback_and_idempotency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = _e2e_settings()
@@ -216,7 +304,7 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
 
     owner = UserRecord(
         id=owner_id,
-        name="Renan Botanico",
+        name="Renan Botânico",
         email="renan@example.com",
         password_hash="argon2",
         is_active=True,
@@ -225,7 +313,7 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
     )
     other_user = UserRecord(
         id=other_user_id,
-        name="Outro Usuario",
+        name="Outro Usuário",
         email="outro@example.com",
         password_hash="argon2",
         is_active=True,
@@ -236,12 +324,32 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
     fake_ik = _FakeImageKitClient()
     storage = ImageKitStorage(settings, client=fake_ik, http_client=fake_ik.build_http())
     dummy_db = _DummySession()
-    persisted: dict[str, Any] = {"logs": []}
+    persisted: dict[str, Any] = {"images": [], "logs": [], "idem": {}}
 
     monkeypatch.setattr(
         analysis_repository,
-        "create_analysis",
-        lambda db, *, user_id, status="pending": AnalysisSummaryRecord(
+        "get_analysis_id_by_idempotency_key",
+        lambda db, *, user_id, idempotency_key: persisted["idem"].get((user_id, idempotency_key)),
+    )
+
+    def _create_analysis(
+        db,
+        *,
+        user_id,
+        status="pending",
+        user_declared_common_name=None,
+        user_declared_scientific_name=None,
+        user_declared_cultivar=None,
+        idempotency_key=None,
+    ):
+        if idempotency_key:
+            persisted["idem"][(user_id, idempotency_key)] = analysis_id
+        persisted["user_declared"] = {
+            "common_name": user_declared_common_name,
+            "scientific_name": user_declared_scientific_name,
+            "cultivar": user_declared_cultivar,
+        }
+        return AnalysisSummaryRecord(
             id=analysis_id,
             user_id=user_id,
             status=status,
@@ -254,20 +362,26 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
             primary_image_id=None,
             created_at=now,
             updated_at=now,
-        ),
-    )
+            user_declared_common_name=user_declared_common_name,
+            user_declared_scientific_name=user_declared_scientific_name,
+            user_declared_cultivar=user_declared_cultivar,
+        )
+
+    monkeypatch.setattr(analysis_repository, "create_analysis", _create_analysis)
 
     def _insert_image(db, **kwargs: Any) -> PlantImageRecord:
         rec = PlantImageRecord(
             id=kwargs["image_id"],
             analysis_id=kwargs["analysis_id"],
             image_type=kwargs["image_type"],
+            capture_role=kwargs.get("capture_role", "legacy"),
             storage_path=kwargs["storage_path"],
             mime_type=kwargs["mime_type"],
             file_size=kwargs["file_size"],
+            quality_metrics=kwargs.get("quality_metrics"),
             created_at=now,
         )
-        persisted["image"] = rec
+        persisted["images"].append(rec)
         return rec
 
     monkeypatch.setattr(botanical_repository, "insert_plant_image", _insert_image)
@@ -292,37 +406,67 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
         lambda db, **kwargs: persisted.update({"result": kwargs}),
     )
 
+    reconciliation_report = TaxonomicReconciliationReport(
+        status="inconclusive",
+        confidence_tier="inconclusive",
+        raw_provider_score=0.7358,
+        top_margin=0.6981,
+        divergence_detected=True,
+        user_alignment="divergent",
+        user_declared_resolved_scientific_name="Lactuca sativa",
+        user_declared_resolved_family="Asteraceae",
+        favorable_evidence=["Correspondência visual Pl@ntNet para Lepidium sativum."],
+        contrary_evidence=[
+            "Hipótese informada pelo usuário aponta família distinta (Asteraceae vs Brassicaceae)."
+        ],
+        limitations=["Plântulas jovens exigem fotos mais próximas de margens e nervuras."],
+        requires_new_photos=True,
+        summary_notice=(
+            "Divergência taxonômica detectada entre a sugestão visual e a espécie informada. "
+            "Nenhuma espécie foi confirmada definitivamente."
+        ),
+    )
+
     def _get_detail(db, *, analysis_id: uuid.UUID, user_id: uuid.UUID):
         if user_id != owner_id:
             return None
-        img: PlantImageRecord = persisted["image"]
+        imgs: list[PlantImageRecord] = persisted["images"]
         health = persisted["health"]
         env = persisted["env"]
+        decl = persisted["user_declared"]
         return AnalysisDetailRecord(
             summary=AnalysisSummaryRecord(
                 id=analysis_id,
                 user_id=owner_id,
-                status="completed",
+                status="inconclusive",
                 botanical_species_id=species_id,
-                scientific_name="Monstera deliciosa",
-                common_name="Costela-de-adao",
-                family="Araceae",
-                genus="Monstera",
-                confidence_score=Decimal("0.9100"),
-                primary_image_id=img.id,
+                scientific_name="Lactuca sativa",
+                common_name="Alface americana",
+                family="Asteraceae",
+                genus="Lactuca",
+                confidence_score=Decimal("0.7358"),
+                primary_image_id=imgs[0].id,
                 created_at=now,
                 updated_at=now,
+                user_declared_common_name=decl["common_name"],
+                user_declared_scientific_name=decl["scientific_name"],
+                user_declared_cultivar=decl["cultivar"],
+                taxonomic_divergence_detected=True,
+                image_count=len(imgs),
             ),
-            gbif_taxon_key=2868241,
+            gbif_taxon_key=3140497,
             taxonomic_rank="species",
             images=[
                 {
                     "id": img.id,
                     "image_type": img.image_type,
+                    "capture_role": img.capture_role,
                     "mime_type": img.mime_type,
                     "file_size": img.file_size,
+                    "quality_metrics": img.quality_metrics,
                     "created_at": img.created_at,
                 }
+                for img in imgs
             ],
             alternatives=[],
             identification_provider="consolidated",
@@ -333,6 +477,9 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
                 "water_stress_indicators": health["water_stress_indicators"],
                 "recommendations": health["recommendations"],
                 "confidence_level": health["confidence_level"],
+                "morphological_profile": health.get("morphological_profile"),
+                "nutritional_hypotheses": health.get("nutritional_hypotheses", []),
+                "alternative_hypotheses": health.get("alternative_hypotheses", []),
                 "created_at": now,
             },
             environmental_assessment={
@@ -346,34 +493,39 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
             diagnosis_provider="grok",
             diagnosis_model="grok-4.7",
             diagnosis_used_fallback=True,
+            reconciliation_report=reconciliation_report.to_dict(),
+            scientific_references=health.get("scientific_references", []),
         )
 
     monkeypatch.setattr(analysis_repository, "get_analysis_detail_for_user", _get_detail)
     monkeypatch.setattr(
         botanical_repository,
         "get_image_for_user",
-        lambda db, *, analysis_id, image_id, user_id: (
-            persisted["image"]
-            if user_id == owner_id and persisted["image"].id == image_id
-            else None
+        lambda db, *, analysis_id, image_id, user_id: next(
+            (img for img in persisted["images"] if user_id == owner_id and img.id == image_id),
+            None,
         ),
     )
 
     class _FakeBotanicalService:
         def run_identification(self, db, **kwargs: Any) -> ConsolidatedIdentification:
+            assert kwargs.get("overview_image_bytes") is not None
+            assert kwargs.get("user_hypothesis") is not None
             return ConsolidatedIdentification(
-                is_conclusive=True,
-                status="completed",
+                is_conclusive=False,
+                status="inconclusive",
                 botanical_species_id=species_id,
-                scientific_name="Monstera deliciosa",
-                common_name="Costela-de-adao",
-                family="Araceae",
-                genus="Monstera",
+                scientific_name="Lactuca sativa",
+                common_name="Alface americana",
+                family="Asteraceae",
+                genus="Lactuca",
                 taxonomic_rank="species",
-                gbif_taxon_key=2868241,
-                confidence_score=Decimal("0.9100"),
+                gbif_taxon_key=3140497,
+                confidence_score=Decimal("0.7358"),
                 alternatives=[],
-                notice="Identificacao provavel consolidada via Pl@ntNet e GBIF.",
+                notice=reconciliation_report.summary_notice,
+                reconciliation=reconciliation_report,
+                divergence_detected=True,
             )
 
     class _GeminiTimeoutProvider:
@@ -382,6 +534,7 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
         is_configured = True
 
         def analyze(self, request: AIAnalysisRequest):
+            assert request.overview_image_bytes is not None
             raise AIProviderError(
                 "Timeout Gemini",
                 provider="gemini",
@@ -399,6 +552,8 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
         is_configured = True
 
         def analyze(self, request: AIAnalysisRequest):
+            assert request.overview_image_bytes is not None
+            assert request.scientific_knowledge_context
             return _sample_ai_response(), AIUsageMetadata(
                 provider="grok",
                 model="grok-4.7",
@@ -411,41 +566,81 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
         fallback_provider=_GrokSuccessProvider(),  # type: ignore[arg-type]
         sleep_fn=lambda _: None,
     )
+    offline_knowledge = BotanicalKnowledgeService(settings, enable_live_external=False)
 
     active_user = {"user": owner}
     app.dependency_overrides[get_current_user] = lambda: active_user["user"]
     app.dependency_overrides[get_db_session] = lambda: dummy_db
     app.dependency_overrides[get_storage] = lambda: storage
     app.dependency_overrides[get_botanical_service] = lambda: _FakeBotanicalService()
+    app.dependency_overrides[get_knowledge_service] = lambda: offline_knowledge
     app.dependency_overrides[get_ai_orchestrator] = lambda: orchestrator
 
     client = TestClient(app)
     client.cookies.set(ACCESS_COOKIE_NAME, "cookie-session-active")
 
-    # 1. Preflight OPTIONS must pass for Vercel origin
+    # 1. Preflight OPTIONS must allow Vercel origin + X-Requested-With + Idempotency-Key
     opt = client.options(
         "/api/v1/analyses/upload",
         headers={
             "Origin": VERCEL_ORIGIN,
             "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "x-requested-with",
+            "Access-Control-Request-Headers": "x-requested-with, idempotency-key",
         },
     )
     assert opt.status_code == 200
     assert opt.headers.get("access-control-allow-origin") == VERCEL_ORIGIN
     assert opt.headers.get("access-control-allow-credentials") == "true"
 
-    # 2. Multipart POST with cross-site CSRF headers & EXIF JPEG
+    csrf_headers = {
+        "Origin": VERCEL_ORIGIN,
+        "Sec-Fetch-Site": "cross-site",
+        "X-Requested-With": "XMLHttpRequest",
+        "Accept": "application/json",
+        "Idempotency-Key": "fl-e2e-idem-0001",
+    }
+
+    # 2. Single-photo legacy upload MUST be rejected with 422
+    single_resp = client.post(
+        "/api/v1/analyses/upload",
+        headers=csrf_headers,
+        files={"detail_image": ("detalhe.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg")},
+    )
+    assert single_resp.status_code == 422
+    assert single_resp.headers.get("access-control-allow-origin") == VERCEL_ORIGIN
+
+    # 3. Unusable dark/flat photo MUST be rejected with 422 BEFORE hitting ImageKit
+    dark_resp = client.post(
+        "/api/v1/analyses/upload",
+        headers=csrf_headers,
+        files={
+            "detail_image": ("escuro.jpg", _make_dark_blurry_jpeg(), "image/jpeg"),
+            "overview_image": ("geral.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+        },
+    )
+    assert dark_resp.status_code == 422
+    assert len(fake_ik.store) == 0
+
+    # 4. Valid dual-photo multipart POST with optional user species hypothesis
     upload = client.post(
         "/api/v1/analyses/upload",
-        headers={
-            "Origin": VERCEL_ORIGIN,
-            "Sec-Fetch-Site": "cross-site",
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json",
+        headers=csrf_headers,
+        files={
+            "detail_image": (
+                "detalhe.jpg",
+                _make_textured_leaf_jpeg_with_exif(seed_offset=0),
+                "image/jpeg",
+            ),
+            "overview_image": (
+                "geral.jpg",
+                _make_textured_leaf_jpeg_with_exif(seed_offset=18),
+                "image/jpeg",
+            ),
         },
-        files={"file": ("monstera.jpg", _make_jpeg_with_exif(), "image/jpeg")},
-        data={"image_type": "leaf"},
+        data={
+            "user_declared_common_name": "Alface americana",
+            "user_declared_scientific_name": "Lactuca sativa",
+        },
     )
     assert upload.status_code == 201
     assert upload.headers.get("access-control-allow-origin") == VERCEL_ORIGIN
@@ -453,32 +648,52 @@ def test_full_e2e_upload_imagekit_botanical_grok_fallback_and_authenticated_read
     assert dummy_db.committed is True
 
     body = upload.json()
-    assert body["scientific_name"] == "Monstera deliciosa"
+    assert body["taxonomic_divergence_detected"] is True
+    assert body["reconciliation"]["divergence_detected"] is True
+    assert body["user_declared_plant"]["common_name"] == "Alface americana"
     assert body["diagnosis_provider"] == "grok"
     assert body["diagnosis_used_fallback"] is True
-    assert len(body["images"]) == 1
+    assert len(body["images"]) == 2
+    assert {img["capture_role"] for img in body["images"]} == {"detail", "overview"}
+    assert body["health_diagnostic"]["morphological_profile"]["leaf_shape"]
+    # Scientific guard: when identification is inconclusive/divergent, species-specific
+    # nutritional hypotheses MUST be suppressed even if the model returned one.
+    assert body["health_diagnostic"]["nutritional_hypotheses"] == []
+    assert len(body["scientific_references"]) >= 1
 
-    # Verify ImageKit stored the file privately with EXIF stripped
-    assert len(fake_ik.store) == 1
-    stored_path, stored_bytes = next(iter(fake_ik.store.values()))
-    assert stored_path.startswith(f"/folhalab/analyses/{owner_id}/{analysis_id}/")
-    with Image.open(BytesIO(stored_bytes)) as normalized:
-        assert len(normalized.getexif()) == 0
+    # Verify ImageKit stored BOTH files privately with EXIF stripped
+    assert len(fake_ik.store) == 2
+    for stored_path, stored_bytes in fake_ik.store.values():
+        assert stored_path.startswith(f"/folhalab/analyses/{owner_id}/{analysis_id}/")
+        with Image.open(BytesIO(stored_bytes)) as normalized:
+            assert len(normalized.getexif()) == 0
 
-    # 3. Owner retrieves image via authenticated endpoint
-    image_url = body["images"][0]["image_url"]
-    img_ok = client.get(image_url, headers={"Origin": VERCEL_ORIGIN})
-    assert img_ok.status_code == 200
-    assert img_ok.content == stored_bytes
-    assert img_ok.headers["cache-control"] == "private, max-age=300"
+    # 5. Retrying with the same Idempotency-Key returns the existing analysis without re-uploading
+    retry = client.post(
+        "/api/v1/analyses/upload",
+        headers=csrf_headers,
+        files={
+            "detail_image": ("detalhe.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+            "overview_image": ("geral.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+        },
+    )
+    assert retry.status_code == 201
+    assert retry.json()["id"] == body["id"]
+    assert len(fake_ik.store) == 2
 
-    # 4. Another user is blocked (404)
+    # 6. Owner retrieves BOTH images via authenticated endpoint; other user gets 404
+    for img_item in body["images"]:
+        img_ok = client.get(img_item["image_url"], headers={"Origin": VERCEL_ORIGIN})
+        assert img_ok.status_code == 200
+        assert img_ok.headers["cache-control"] == "private, max-age=300"
+
     active_user["user"] = other_user
-    img_forbidden = client.get(image_url, headers={"Origin": VERCEL_ORIGIN})
-    assert img_forbidden.status_code == 404
+    for img_item in body["images"]:
+        img_forbidden = client.get(img_item["image_url"], headers={"Origin": VERCEL_ORIGIN})
+        assert img_forbidden.status_code == 404
 
 
-def test_storage_failure_returns_502_and_post_upload_failure_deletes_orphan_with_cors(
+def test_storage_failure_returns_502_and_post_upload_failure_deletes_both_orphans_with_cors(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     settings = _e2e_settings()
@@ -501,7 +716,7 @@ def test_storage_failure_returns_502_and_post_upload_failure_deletes_orphan_with
     monkeypatch.setattr(
         analysis_repository,
         "create_analysis",
-        lambda db, *, user_id, status="pending": AnalysisSummaryRecord(
+        lambda db, *, user_id, status="pending", **kwargs: AnalysisSummaryRecord(
             id=analysis_id,
             user_id=user_id,
             status=status,
@@ -524,6 +739,9 @@ def test_storage_failure_returns_502_and_post_upload_failure_deletes_orphan_with
     app.dependency_overrides[get_current_user] = lambda: owner
     app.dependency_overrides[get_db_session] = lambda: dummy_db
     app.dependency_overrides[get_storage] = lambda: _FailingStorage()
+    app.dependency_overrides[get_knowledge_service] = lambda: BotanicalKnowledgeService(
+        settings, enable_live_external=False
+    )
 
     client = TestClient(app)
     client.cookies.set(ACCESS_COOKIE_NAME, "cookie-session-active")
@@ -537,8 +755,10 @@ def test_storage_failure_returns_502_and_post_upload_failure_deletes_orphan_with
     bad_img = client.post(
         "/api/v1/analyses/upload",
         headers=headers,
-        files={"file": ("broken.jpg", b"\xff\xd8\xff\xe0corrupted", "image/jpeg")},
-        data={"image_type": "leaf"},
+        files={
+            "detail_image": ("broken.jpg", b"\xff\xd8\xff\xe0corrupted", "image/jpeg"),
+            "overview_image": ("geral.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+        },
     )
     assert bad_img.status_code == 422
     assert bad_img.headers.get("access-control-allow-origin") == VERCEL_ORIGIN
@@ -547,14 +767,16 @@ def test_storage_failure_returns_502_and_post_upload_failure_deletes_orphan_with
     resp_502 = client.post(
         "/api/v1/analyses/upload",
         headers=headers,
-        files={"file": ("leaf.jpg", _make_jpeg_with_exif(), "image/jpeg")},
-        data={"image_type": "leaf"},
+        files={
+            "detail_image": ("detalhe.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+            "overview_image": ("geral.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+        },
     )
     assert resp_502.status_code == 502
     assert resp_502.headers.get("access-control-allow-origin") == VERCEL_ORIGIN
     assert dummy_db.rolled_back is True
 
-    # Post-upload DB error rolls back, deletes orphaned ImageKit file, and returns 500 JSON + CORS
+    # Post-upload DB error rolls back, deletes BOTH orphaned ImageKit files, and returns 500 JSON
     fake_ik = _FakeImageKitClient()
     ik_storage = ImageKitStorage(settings, client=fake_ik, http_client=fake_ik.build_http())
     dummy_db_2 = _DummySession()
@@ -569,12 +791,227 @@ def test_storage_failure_returns_502_and_post_upload_failure_deletes_orphan_with
     resp_500 = client.post(
         "/api/v1/analyses/upload",
         headers=headers,
-        files={"file": ("leaf.jpg", _make_jpeg_with_exif(), "image/jpeg")},
-        data={"image_type": "leaf"},
+        files={
+            "detail_image": ("detalhe.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+            "overview_image": ("geral.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg"),
+        },
     )
     assert resp_500.status_code == 500
     assert resp_500.headers.get("access-control-allow-origin") == VERCEL_ORIGIN
     assert resp_500.headers.get("x-request-id")
     assert dummy_db_2.rolled_back is True
-    assert len(fake_ik.deleted_ids) == 1
+    assert len(fake_ik.deleted_ids) == 2
     assert len(fake_ik.store) == 0
+
+
+def test_deprecated_legacy_single_photo_transition_preserves_rigor_and_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Progressive deploy transition: legacy `file` works safely with Deprecation headers."""
+    settings = _e2e_settings()
+    app = create_app(settings)
+    now = datetime.now(UTC)
+    owner_id = uuid.uuid4()
+    analysis_id = uuid.uuid4()
+
+    owner = UserRecord(
+        id=owner_id,
+        name="Renan",
+        email="renan@example.com",
+        password_hash="argon2",
+        is_active=True,
+        created_at=now,
+        updated_at=now,
+    )
+    fake_ik = _FakeImageKitClient()
+    storage = ImageKitStorage(settings, client=fake_ik, http_client=fake_ik.build_http())
+    dummy_db = _DummySession()
+    persisted: dict[str, Any] = {"images": []}
+
+    monkeypatch.setattr(
+        analysis_repository,
+        "create_analysis",
+        lambda db, *, user_id, status="pending", **kwargs: AnalysisSummaryRecord(
+            id=analysis_id,
+            user_id=user_id,
+            status=status,
+            botanical_species_id=None,
+            scientific_name=None,
+            common_name=None,
+            family=None,
+            genus=None,
+            confidence_score=None,
+            primary_image_id=None,
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+
+    def _insert_img(db, **kwargs: Any) -> PlantImageRecord:
+        rec = PlantImageRecord(
+            id=kwargs["image_id"],
+            analysis_id=kwargs["analysis_id"],
+            image_type=kwargs["image_type"],
+            capture_role=kwargs.get("capture_role", "legacy"),
+            storage_path=kwargs["storage_path"],
+            mime_type=kwargs["mime_type"],
+            file_size=kwargs["file_size"],
+            quality_metrics=kwargs.get("quality_metrics"),
+            created_at=now,
+        )
+        persisted["images"].append(rec)
+        return rec
+
+    monkeypatch.setattr(botanical_repository, "insert_plant_image", _insert_img)
+    monkeypatch.setattr(
+        botanical_repository,
+        "insert_ai_provider_log",
+        lambda db, **kw: uuid.uuid4(),
+    )
+    monkeypatch.setattr(
+        botanical_repository,
+        "upsert_health_diagnostic",
+        lambda db, **kw: persisted.update({"health": kw}) or uuid.uuid4(),
+    )
+    monkeypatch.setattr(
+        botanical_repository,
+        "upsert_environmental_assessment",
+        lambda db, **kw: persisted.update({"env": kw}) or uuid.uuid4(),
+    )
+    monkeypatch.setattr(analysis_repository, "update_analysis_result", lambda db, **kw: None)
+
+    def _get_detail(db, *, analysis_id: uuid.UUID, user_id: uuid.UUID):
+        img = persisted["images"][0]
+        return AnalysisDetailRecord(
+            summary=AnalysisSummaryRecord(
+                id=analysis_id,
+                user_id=owner_id,
+                status="completed",
+                botanical_species_id=None,
+                scientific_name="Monstera deliciosa",
+                common_name="Costela-de-adão",
+                family="Araceae",
+                genus="Monstera",
+                confidence_score=Decimal("0.8200"),
+                primary_image_id=img.id,
+                created_at=now,
+                updated_at=now,
+                image_count=1,
+            ),
+            gbif_taxon_key=2868241,
+            taxonomic_rank="species",
+            images=[
+                {
+                    "id": img.id,
+                    "image_type": img.image_type,
+                    "capture_role": img.capture_role,
+                    "mime_type": img.mime_type,
+                    "file_size": img.file_size,
+                    "quality_metrics": img.quality_metrics,
+                    "created_at": img.created_at,
+                }
+            ],
+            alternatives=[],
+            identification_provider="consolidated",
+            health_diagnostic={**persisted["health"], "created_at": now},
+            environmental_assessment={**persisted["env"], "created_at": now},
+            diagnosis_provider="grok",
+            diagnosis_model="grok-4.7",
+            diagnosis_used_fallback=False,
+        )
+
+    monkeypatch.setattr(analysis_repository, "get_analysis_detail_for_user", _get_detail)
+
+    class _SingleCheckBotanical:
+        def run_identification(self, db, **kwargs: Any) -> ConsolidatedIdentification:
+            # Must receive single photo (overview_image_bytes=None) so dual_photo_provided=False
+            assert kwargs.get("overview_image_bytes") is None
+            return ConsolidatedIdentification(
+                is_conclusive=True,
+                status="completed",
+                botanical_species_id=None,
+                scientific_name="Monstera deliciosa",
+                common_name="Costela-de-adão",
+                family="Araceae",
+                genus="Monstera",
+                taxonomic_rank="species",
+                gbif_taxon_key=2868241,
+                confidence_score=Decimal("0.8200"),
+                alternatives=[],
+                notice="Identificação moderada em foto única.",
+                reconciliation=TaxonomicReconciliationReport(
+                    status="completed",
+                    confidence_tier="moderate",
+                    raw_provider_score=0.82,
+                    top_margin=0.60,
+                    divergence_detected=False,
+                    user_alignment="not_provided",
+                    user_declared_resolved_scientific_name=None,
+                    user_declared_resolved_family=None,
+                    favorable_evidence=["Correspondência moderada."],
+                    contrary_evidence=[],
+                    limitations=["Apenas uma fotografia disponível."],
+                    requires_new_photos=False,
+                    summary_notice="Identificação moderada em foto única.",
+                ),
+            )
+
+    class _SingleOkProvider:
+        provider_name = "gemini"
+        model_name = "gemini-3.8-flash"
+        is_configured = True
+
+        def analyze(self, request: AIAnalysisRequest):
+            assert request.overview_image_bytes is None
+            return _sample_ai_response(), AIUsageMetadata(
+                provider="gemini",
+                model="gemini-3.8-flash",
+                latency_ms=120,
+            )
+
+    app.dependency_overrides[get_current_user] = lambda: owner
+    app.dependency_overrides[get_db_session] = lambda: dummy_db
+    app.dependency_overrides[get_storage] = lambda: storage
+    app.dependency_overrides[get_botanical_service] = lambda: _SingleCheckBotanical()
+    app.dependency_overrides[get_knowledge_service] = lambda: BotanicalKnowledgeService(
+        settings, enable_live_external=False
+    )
+    app.dependency_overrides[get_ai_orchestrator] = lambda: AIOrchestrator(
+        settings,
+        primary_provider=_SingleOkProvider(),  # type: ignore[arg-type]
+        fallback_provider=None,
+    )
+
+    client = TestClient(app)
+    client.cookies.set(ACCESS_COOKIE_NAME, "cookie-session-active")
+    headers = {
+        "Origin": VERCEL_ORIGIN,
+        "Sec-Fetch-Site": "cross-site",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+
+    # Unusable dark legacy photo is STILL blocked with 422 before touching storage
+    bad_legacy = client.post(
+        "/api/v1/analyses/upload",
+        headers=headers,
+        files={"file": ("escuro.jpg", _make_dark_blurry_jpeg(), "image/jpeg")},
+        data={"image_type": "leaf"},
+    )
+    assert bad_legacy.status_code == 422
+    assert len(fake_ik.store) == 0
+
+    # Valid legacy Phase 6 upload succeeds with Deprecation header & transition notice
+    ok_legacy = client.post(
+        "/api/v1/analyses/upload",
+        headers=headers,
+        files={"file": ("folha.jpg", _make_textured_leaf_jpeg_with_exif(), "image/jpeg")},
+        data={"image_type": "leaf"},
+    )
+    assert ok_legacy.status_code == 201
+    assert ok_legacy.headers.get("deprecation") == "true"
+    assert ok_legacy.headers.get("x-folhalab-upload-contract") == "legacy-single-photo-deprecated"
+    payload = ok_legacy.json()
+    assert len(payload["images"]) == 1
+    assert payload["images"][0]["capture_role"] == "legacy"
+    notice_lower = (payload["identification_notice"] or "").lower()
+    assert "modo transitório de fotografia única" in notice_lower

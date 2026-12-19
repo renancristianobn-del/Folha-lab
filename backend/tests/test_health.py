@@ -25,6 +25,7 @@ def test_liveness_health_endpoint(client: TestClient) -> None:
     payload = response.json()
     assert payload["status"] == "ok"
     assert payload["database_target"] == "local"
+    assert payload["upload_contract"] == "dual_photo_v2"
     assert "timestamp" in payload
 
 

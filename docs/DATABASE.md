@@ -84,13 +84,14 @@ erDiagram
 
 ---
 
-## 5. Migrations Aplicadas (Alembic)
+## 5. Migrations Versionadas (Alembic)
 
-| Revisão | Arquivo | Descrição |
-| --- | --- | --- |
-| `0001_infra` | `database/migrations/versions/20261217_0001_infra_infrastructure_bootstrap.py` | Extensão `pg_trgm` e função `public.set_updated_at()`. |
-| `0002_core_schema` | `database/migrations/versions/20261217_0002_core_schema.py` | Criação das 8 tabelas de domínio, 24 `CHECK`s, FKs, 3 triggers `set_updated_at()` e índices B-Tree/Parciais/GIN. |
-| `0003_auth_sessions` | `database/migrations/versions/20261217_0003_auth_sessions.py` | Criação da tabela `user_sessions` e índice parcial `ix_user_sessions_user_id_active`. |
+| Revisão | Arquivo | Status no Neon | Descrição |
+| --- | --- | --- | --- |
+| `0001_infra` | `database/migrations/versions/20261217_0001_infra_infrastructure_bootstrap.py` | Aplicada | Extensão `pg_trgm` e função `public.set_updated_at()`. |
+| `0002_core_schema` | `database/migrations/versions/20261217_0002_core_schema.py` | Aplicada | Criação das 8 tabelas de domínio, 24 `CHECK`s, FKs, 3 triggers `set_updated_at()` e índices B-Tree/Parciais/GIN. |
+| `0003_auth_sessions` | `database/migrations/versions/20261217_0003_auth_sessions.py` | Aplicada | Criação da tabela `user_sessions` e índice parcial `ix_user_sessions_user_id_active`. |
+| `0004_phase7_multimodal_rag` | `database/migrations/versions/20261219_0004_phase7_multimodal_rag.py` | Pendente de autorização | Migration estritamente aditiva da Fase 7: colunas de hipótese do usuário, divergência taxonômica e idempotência em `plant_analyses`; `capture_role` e `quality_metrics` em `plant_images`; `reconciliation_report` em `plant_identifications`; `morphological_profile`, `nutritional_hypotheses`, `alternative_hypotheses` e `scientific_references` em `health_diagnostics`; extensão dos provedores em `ai_provider_logs` (`pubmed`, `eppo`, `rag_catalog`); criação da tabela `botanical_knowledge_cache`. Os repositórios detectam automaticamente o schema ativo (`0003` vs `0004`) para garantir compatibilidade zero-downtime. |
 
 Comandos de rotina:
 ```bash

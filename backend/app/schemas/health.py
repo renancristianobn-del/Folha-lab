@@ -25,6 +25,7 @@ class HealthResponse(BaseModel):
     version: str
     environment: str
     database_target: Literal["local", "neon"]
+    upload_contract: Literal["dual_photo_v2"] = "dual_photo_v2"
     timestamp: datetime
 
 

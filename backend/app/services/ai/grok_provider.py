@@ -61,24 +61,48 @@ class GrokProvider:
                 latency_ms=0,
             )
 
-        encoded_image = base64.b64encode(request.image_bytes).decode("ascii")
-        data_uri = f"data:{request.mime_type};base64,{encoded_image}"
+        encoded_detail = base64.b64encode(request.image_bytes).decode("ascii")
+        detail_uri = f"data:{request.mime_type};base64,{encoded_detail}"
         endpoint = f"{self._base_url}/chat/completions"
 
+        user_content: list[dict[str, object]] = [
+            {"type": "text", "text": build_user_prompt(request)},
+        ]
+        if request.overview_image_bytes is not None and request.overview_mime_type is not None:
+            encoded_overview = base64.b64encode(request.overview_image_bytes).decode("ascii")
+            overview_uri = f"data:{request.overview_mime_type};base64,{encoded_overview}"
+            user_content.extend(
+                [
+                    {
+                        "type": "text",
+                        "text": (
+                            "FOTOGRAFIA A — DETALHAMENTO "
+                            "(folhas, nervuras, margens, sintomas):"
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": detail_uri}},
+                    {
+                        "type": "text",
+                        "text": (
+                            "FOTOGRAFIA B — VISÃO GERAL (planta inteira, porte, disposição "
+                            "foliar, substrato e ambiente):"
+                        ),
+                    },
+                    {"type": "image_url", "image_url": {"url": overview_uri}},
+                ]
+            )
+        else:
+            user_content.append({"type": "image_url", "image_url": {"url": detail_uri}})
+
+        # Grok-4 models require `max_completion_tokens` (legacy `max_tokens` fails with HTTP 400)
         payload = {
             "model": self._model,
             "temperature": 0.2,
-            "max_tokens": self._max_output_tokens,
+            "max_completion_tokens": self._max_output_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": SYSTEM_INSTRUCTIONS},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": build_user_prompt(request)},
-                        {"type": "image_url", "image_url": {"url": data_uri}},
-                    ],
-                },
+                {"role": "user", "content": user_content},
             ],
         }
         headers = {

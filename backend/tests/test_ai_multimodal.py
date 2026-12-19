@@ -178,10 +178,12 @@ def test_grok_provider_success_uses_bearer_xai_key() -> None:
         ai_model_grok="grok-4.7",
     )
     captured_auth = ""
+    captured_payload: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal captured_auth
+        nonlocal captured_auth, captured_payload
         captured_auth = request.headers.get("authorization", "")
+        captured_payload = json.loads(request.content.decode("utf-8"))
         return httpx.Response(
             200,
             json={
@@ -190,11 +192,30 @@ def test_grok_provider_success_uses_bearer_xai_key() -> None:
             },
         )
 
+    dual_request = AIAnalysisRequest(
+        image_bytes=b"\xff\xd8\xff\xe0" + b"\x01" * 64,
+        mime_type="image/jpeg",
+        overview_image_bytes=b"\xff\xd8\xff\xe0" + b"\x02" * 64,
+        overview_mime_type="image/jpeg",
+        image_type="leaf",
+        scientific_name="Lactuca sativa",
+        common_name="Alface americana",
+        family="Asteraceae",
+        identification_confidence=0.84,
+    )
+
     with httpx.Client(transport=httpx.MockTransport(handler)) as mock_http:
         provider = GrokProvider(settings, http_client=mock_http)
-        result, usage = provider.analyze(_sample_request())
+        result, usage = provider.analyze(dual_request)
 
     assert captured_auth == "Bearer dummy-xai-secret-value"
+    assert "max_completion_tokens" in captured_payload
+    assert "max_tokens" not in captured_payload
+    user_parts = captured_payload["messages"][1]["content"]
+    image_parts = [p for p in user_parts if p.get("type") == "image_url"]
+    assert len(image_parts) == 2
+    assert any("FOTOGRAFIA A" in str(p.get("text", "")) for p in user_parts)
+    assert any("FOTOGRAFIA B" in str(p.get("text", "")) for p in user_parts)
     assert result.general_health == "mild_stress"
     assert usage.provider == "grok"
     assert usage.model == "grok-4.7"

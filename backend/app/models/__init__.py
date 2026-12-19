@@ -10,11 +10,13 @@ from app.models.analysis import (
     PlantImage,
 )
 from app.models.botanical import BotanicalSpecies
+from app.models.knowledge import BotanicalKnowledgeCache
 from app.models.user import User, UserSession
 
 __all__ = [
     "AIProviderLog",
     "Base",
+    "BotanicalKnowledgeCache",
     "BotanicalSpecies",
     "EnvironmentalAssessment",
     "HealthDiagnostic",

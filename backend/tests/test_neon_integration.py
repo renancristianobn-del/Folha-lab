@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image
+from PIL import Image, ImageDraw
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.endpoints.analyses import (
     get_ai_orchestrator,
     get_botanical_service,
+    get_knowledge_service,
     get_storage,
 )
 from app.api.v1.endpoints.auth import get_login_rate_limiter
@@ -35,6 +36,7 @@ from app.services.ai.orchestrator import AIOrchestrator
 from app.services.ai.schemas import AIResponseSchema, AIUsageMetadata
 from app.services.botanical.identification_service import BotanicalIdentificationService
 from app.services.image_processing.storage import LocalFileStorage
+from app.services.knowledge.knowledge_service import BotanicalKnowledgeService
 
 CSRF_HEADERS = {
     "Origin": "http://localhost:3000",
@@ -498,25 +500,49 @@ class _StubPlantNetProvider:
             sanitized_response={"results_count": len(self._candidates)},
         )
 
+    def identify_many(self, images: list[tuple[bytes, str, str]]):
+        return IdentificationProviderResult(
+            provider="plantnet",
+            status="success",
+            latency_ms=92,
+            candidates=self._candidates,
+            sanitized_response={"results_count": len(self._candidates), "images_sent": len(images)},
+        )
+
 
 class _StubGBIFProvider:
-    def match_species(self, scientific_name: str) -> TaxonomicEnrichmentResult:
+    def match_species(
+        self,
+        scientific_name: str,
+        *,
+        include_details: bool = False,
+    ) -> TaxonomicEnrichmentResult:
         return TaxonomicEnrichmentResult(
             provider="gbif",
             status="success",
             latency_ms=42,
             matched=True,
             scientific_name=scientific_name,
+            accepted_scientific_name=scientific_name,
             family="Araceae",
             genus="Monstera",
             taxonomic_rank="species",
             gbif_taxon_key=2868241,
+            taxonomic_status="ACCEPTED",
         )
 
 
-def _create_sample_leaf_jpeg() -> bytes:
+def _create_sample_leaf_jpeg(*, offset: int = 0) -> bytes:
+    """Create a sharp, well-lit 640x640 textured foliage JPEG so quality checks pass."""
+    img = Image.new("RGB", (640, 640), color=(64, 134, 76))
+    draw = ImageDraw.Draw(img)
+    for x in range(40, 600, 32):
+        draw.line([(x, 30), (x + 12, 610)], fill=(28, 90, 40), width=3)
+    for y in range(40, 600, 28):
+        draw.line([(30, y), (610, y + 10)], fill=(116, 178, 94), width=2)
+    draw.ellipse([90 + offset, 90, 550 - offset, 550], outline=(20, 72, 34), width=5)
     buf = BytesIO()
-    Image.new("RGB", (220, 220), color=(42, 148, 78)).save(buf, format="JPEG")
+    img.save(buf, format="JPEG", quality=92)
     return buf.getvalue()
 
 
@@ -611,6 +637,9 @@ def test_upload_botanical_identification_stats_and_image_isolation(
     app.dependency_overrides[get_login_rate_limiter] = lambda: LoginRateLimiter()
     app.dependency_overrides[get_storage] = lambda: storage
     app.dependency_overrides[get_botanical_service] = lambda: stub_service
+    app.dependency_overrides[get_knowledge_service] = lambda: BotanicalKnowledgeService(
+        settings, enable_live_external=False
+    )
     app.dependency_overrides[get_ai_orchestrator] = lambda: stub_orchestrator
 
     email_a = f"upload-a-{uuid.uuid4().hex[:8]}@example.com"
@@ -636,17 +665,29 @@ def test_upload_botanical_identification_stats_and_image_isolation(
         bad_resp = client_a.post(
             "/api/v1/analyses/upload",
             headers=CSRF_HEADERS,
-            files={"file": ("fake.jpg", b"not-a-real-image", "image/jpeg")},
-            data={"image_type": "leaf"},
+            files={
+                "detail_image": ("fake.jpg", b"not-a-real-image", "image/jpeg"),
+                "overview_image": ("geral.jpg", _create_sample_leaf_jpeg(), "image/jpeg"),
+            },
         )
         assert bad_resp.status_code == 422
 
-        # Valid leaf photo executes full pipeline and persists across all domain tables
+        # Missing overview photo MUST be rejected with 422
+        missing_second = client_a.post(
+            "/api/v1/analyses/upload",
+            headers=CSRF_HEADERS,
+            files={"detail_image": ("folha.jpg", _create_sample_leaf_jpeg(), "image/jpeg")},
+        )
+        assert missing_second.status_code == 422
+
+        # Valid dual-photo pair executes full pipeline and persists safely across domain tables
         upload_resp = client_a.post(
             "/api/v1/analyses/upload",
             headers=CSRF_HEADERS,
-            files={"file": ("folha.jpg", _create_sample_leaf_jpeg(), "image/jpeg")},
-            data={"image_type": "leaf"},
+            files={
+                "detail_image": ("folha.jpg", _create_sample_leaf_jpeg(offset=0), "image/jpeg"),
+                "overview_image": ("planta.jpg", _create_sample_leaf_jpeg(offset=16), "image/jpeg"),
+            },
         )
         assert upload_resp.status_code == 201
         detail = upload_resp.json()
@@ -654,7 +695,9 @@ def test_upload_botanical_identification_stats_and_image_isolation(
         assert detail["scientific_name"] == "Monstera deliciosa"
         assert detail["family"] == "Araceae"
         assert detail["gbif_taxon_key"] == 2868241
-        assert len(detail["images"]) == 1
+        assert len(detail["images"]) == 2
+        assert detail["reconciliation"] is not None
+        assert len(detail["scientific_references"]) >= 1
         assert detail["health_diagnostic"]["general_health"] == "healthy"
         assert "pH" in detail["environmental_assessment"]["limitations"]
         assert detail["diagnosis_provider"] == "grok"
@@ -690,11 +733,12 @@ def test_upload_botanical_identification_stats_and_image_isolation(
         stats_b = client_b.get("/api/v1/analyses/stats").json()
         assert stats_b["total_analyses"] == 0
 
-        # Image streaming enforces strict user isolation
-        image_url = detail["images"][0]["image_url"]
-        img_a = client_a.get(image_url)
-        assert img_a.status_code == 200
-        assert img_a.headers["content-type"] == "image/jpeg"
+        # Image streaming enforces strict user isolation for BOTH photos
+        for img_entry in detail["images"]:
+            image_url = img_entry["image_url"]
+            img_a = client_a.get(image_url)
+            assert img_a.status_code == 200
+            assert img_a.headers["content-type"] == "image/jpeg"
 
-        img_b = client_b.get(image_url)
-        assert img_b.status_code == 404
+            img_b = client_b.get(image_url)
+            assert img_b.status_code == 404

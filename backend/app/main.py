@@ -53,8 +53,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_origins=active_settings.cors_origin_list,
         allow_credentials=True,
         allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-Requested-With", "X-Request-ID"],
-        expose_headers=["X-Request-ID"],
+        allow_headers=[
+            "Authorization",
+            "Content-Type",
+            "X-Requested-With",
+            "X-Request-ID",
+            "Idempotency-Key",
+        ],
+        expose_headers=[
+            "X-Request-ID",
+            "Deprecation",
+            "X-FolhaLab-Upload-Contract",
+        ],
     )
 
     application.include_router(api_v1_router, prefix=active_settings.api_v1_prefix)

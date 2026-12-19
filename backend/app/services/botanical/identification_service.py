@@ -1,15 +1,21 @@
-"""Botanical identification orchestration service (Pl@ntNet + GBIF consolidation).
+"""Botanical identification orchestration service (Pl@ntNet multi-image + GBIF + reconciliation).
 
 Enforces scientific rigor:
 - Never fabricates scientific names, taxonomic metadata, or confidence scores.
-- Returns explicit inconclusive status whenever confidence is below threshold or
-  the external identification provider is unconfigured/unavailable.
+- Runs independent visual identification before comparing against optional user-declared species.
+- Uses GBIF (accepted name, synonyms, vernacular names) for taxonomic validation.
+- Reconciles visual scores, top-1/top-2 margin, image quality, and user hypothesis.
+- Returns explicit inconclusive status whenever confidence or photographic evidence is insufficient
+  or when a taxonomic divergence prevents safe confirmation.
 - Logs every external provider invocation in `ai_provider_logs` (without secrets).
 """
 
+from __future__ import annotations
+
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy.orm import Session
 
@@ -25,6 +31,13 @@ from app.integrations.plantnet.client import (
     PlantNetClient,
 )
 from app.repositories import botanical_repository
+from app.services.botanical.reconciliation_service import (
+    TaxonomicReconciliationReport,
+    UserPlantHypothesis,
+    reconcile_identifications,
+    resolve_common_name_hint,
+)
+from app.services.image_processing.quality import ImageQualityReport
 
 
 @dataclass(frozen=True)
@@ -41,11 +54,15 @@ class ConsolidatedIdentification:
     taxonomic_rank: str | None
     gbif_taxon_key: int | None
     confidence_score: Decimal | None
-    alternatives: list[dict]
+    alternatives: list[dict[str, Any]]
     notice: str
+    divergence_detected: bool = False
+    reconciliation: TaxonomicReconciliationReport | None = None
+    synonyms: list[str] = field(default_factory=list)
+    vernacular_names: list[str] = field(default_factory=list)
 
 
-def _serialize_candidates(candidates: list[BotanicalCandidate]) -> list[dict]:
+def _serialize_candidates(candidates: list[BotanicalCandidate]) -> list[dict[str, Any]]:
     return [
         {
             "scientific_name": c.scientific_name,
@@ -59,7 +76,7 @@ def _serialize_candidates(candidates: list[BotanicalCandidate]) -> list[dict]:
 
 
 class BotanicalIdentificationService:
-    """Coordinates provider calls, confidence gating, GBIF enrichment, and persistence."""
+    """Coordinates provider calls, GBIF taxonomy, reconciliation, and persistence."""
 
     def __init__(
         self,
@@ -72,6 +89,21 @@ class BotanicalIdentificationService:
         self._identification_provider = identification_provider or PlantNetClient(settings)
         self._taxonomic_provider = taxonomic_provider or GBIFClient(settings)
 
+    def _query_gbif_safe(
+        self,
+        scientific_name: str,
+        *,
+        include_details: bool = True,
+    ) -> TaxonomicEnrichmentResult:
+        try:
+            return self._taxonomic_provider.match_species(
+                scientific_name,
+                include_details=include_details,
+            )
+        except TypeError:
+            # Backward compatibility for simple test doubles without `include_details` kwarg
+            return self._taxonomic_provider.match_species(scientific_name)
+
     def run_identification(
         self,
         db: Session,
@@ -80,13 +112,28 @@ class BotanicalIdentificationService:
         image_bytes: bytes,
         mime_type: str,
         image_type: str,
+        overview_image_bytes: bytes | None = None,
+        overview_mime_type: str | None = None,
+        detail_quality: ImageQualityReport | None = None,
+        overview_quality: ImageQualityReport | None = None,
+        user_hypothesis: UserPlantHypothesis | None = None,
     ) -> ConsolidatedIdentification:
-        """Identify plant species from a normalized photo and persist results/telemetry."""
-        provider_result = self._identification_provider.identify(
-            image_bytes=image_bytes,
-            mime_type=mime_type,
-            image_type=image_type,
-        )
+        """Identify species independently from 1 or 2 photos, enrich via GBIF, and reconcile."""
+        dual_photo = overview_image_bytes is not None and overview_mime_type is not None
+
+        if dual_photo and hasattr(self._identification_provider, "identify_many"):
+            provider_result = self._identification_provider.identify_many(
+                [
+                    (image_bytes, mime_type, image_type),
+                    (overview_image_bytes, overview_mime_type, "whole_plant"),
+                ]
+            )
+        else:
+            provider_result = self._identification_provider.identify(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                image_type=image_type,
+            )
 
         # Always persist operational telemetry (without secrets/PII)
         botanical_repository.insert_ai_provider_log(
@@ -100,15 +147,35 @@ class BotanicalIdentificationService:
             error_category=provider_result.error_category,
         )
 
+        # Independently resolve user's optional hypothesis via GBIF (for fair taxonomic comparison)
+        user_gbif: TaxonomicEnrichmentResult | None = None
+        if user_hypothesis and user_hypothesis.is_provided:
+            query_name = (
+                user_hypothesis.scientific_name.strip()
+                if user_hypothesis.scientific_name and user_hypothesis.scientific_name.strip()
+                else resolve_common_name_hint(user_hypothesis.common_name)
+            )
+            if query_name:
+                user_gbif = self._query_gbif_safe(query_name, include_details=False)
+
         if provider_result.status != "success" or not provider_result.candidates:
+            reconciliation = reconcile_identifications(
+                candidates=[],
+                top_gbif=None,
+                user_hypothesis=user_hypothesis,
+                user_gbif=user_gbif,
+                detail_quality=detail_quality,
+                overview_quality=overview_quality,
+                min_confidence=self._settings.botanical_min_confidence,
+                high_confidence_threshold=self._settings.botanical_high_confidence_threshold,
+                min_margin=self._settings.botanical_min_margin,
+                dual_photo_provided=dual_photo,
+            )
             notice = (
-                "Identificacao botanica nao conclusiva: provedor Pl@ntNet nao configurado "
+                "Identificação botânica não conclusiva: provedor Pl@ntNet não configurado "
                 "neste ambiente (defina PLANTNET_API_KEY)."
                 if provider_result.error_category == "provider_unconfigured"
-                else (
-                    "Nao foi possivel identificar a especie com seguranca a partir "
-                    "desta fotografia. Envie uma imagem nitida das folhas ou flores."
-                )
+                else reconciliation.summary_notice
             )
             botanical_repository.insert_plant_identification(
                 db,
@@ -118,6 +185,7 @@ class BotanicalIdentificationService:
                 confidence_score=Decimal("0.0000"),
                 alternatives=[],
                 raw_response=provider_result.sanitized_response,
+                reconciliation_report=reconciliation.to_dict(),
             )
             return ConsolidatedIdentification(
                 is_conclusive=False,
@@ -132,22 +200,54 @@ class BotanicalIdentificationService:
                 confidence_score=None,
                 alternatives=[],
                 notice=notice,
+                divergence_detected=False,
+                reconciliation=reconciliation,
             )
 
         top = provider_result.candidates[0]
-        alternatives_payload = _serialize_candidates(provider_result.candidates[1:5])
         top_score_dec = Decimal(f"{top.confidence_score:.4f}")
 
-        if top.confidence_score < self._settings.botanical_min_confidence:
+        # Query GBIF for the top candidate whenever above minimal threshold or user declared a name
+        top_gbif: TaxonomicEnrichmentResult | None = None
+        if top.confidence_score >= self._settings.botanical_min_confidence or (
+            user_hypothesis and user_hypothesis.is_provided
+        ):
+            top_gbif = self._query_gbif_safe(top.scientific_name, include_details=True)
+            botanical_repository.insert_ai_provider_log(
+                db,
+                analysis_id=analysis_id,
+                provider="gbif",
+                model="gbif-species-match-v1",
+                operation="taxonomic_enrichment",
+                status=top_gbif.status,
+                latency_ms=top_gbif.latency_ms,
+                error_category=top_gbif.error_category,
+            )
+
+        reconciliation = reconcile_identifications(
+            candidates=provider_result.candidates,
+            top_gbif=top_gbif,
+            user_hypothesis=user_hypothesis,
+            user_gbif=user_gbif,
+            detail_quality=detail_quality,
+            overview_quality=overview_quality,
+            min_confidence=self._settings.botanical_min_confidence,
+            high_confidence_threshold=self._settings.botanical_high_confidence_threshold,
+            min_margin=self._settings.botanical_min_margin,
+            dual_photo_provided=dual_photo,
+        )
+
+        if reconciliation.status == "inconclusive":
             all_candidates_payload = _serialize_candidates(provider_result.candidates[:5])
             botanical_repository.insert_plant_identification(
                 db,
                 analysis_id=analysis_id,
                 botanical_species_id=None,
-                provider="plantnet",
+                provider="consolidated" if (top_gbif and top_gbif.matched) else "plantnet",
                 confidence_score=top_score_dec,
                 alternatives=all_candidates_payload,
                 raw_response=provider_result.sanitized_response,
+                reconciliation_report=reconciliation.to_dict(),
             )
             return ConsolidatedIdentification(
                 is_conclusive=False,
@@ -161,36 +261,26 @@ class BotanicalIdentificationService:
                 gbif_taxon_key=None,
                 confidence_score=top_score_dec,
                 alternatives=all_candidates_payload,
-                notice=(
-                    "Confianca insuficiente para confirmar a especie com seguranca. "
-                    "As candidatas abaixo sao apenas sugestoes preliminares."
-                ),
+                notice=reconciliation.summary_notice,
+                divergence_detected=reconciliation.divergence_detected,
+                reconciliation=reconciliation,
+                synonyms=list(top_gbif.synonyms) if top_gbif else [],
+                vernacular_names=list(top_gbif.vernacular_names) if top_gbif else [],
             )
 
-        # Enrich taxonomy via GBIF Backbone API
-        gbif_result: TaxonomicEnrichmentResult = self._taxonomic_provider.match_species(
-            top.scientific_name
-        )
-        botanical_repository.insert_ai_provider_log(
-            db,
-            analysis_id=analysis_id,
-            provider="gbif",
-            model="gbif-species-match-v1",
-            operation="taxonomic_enrichment",
-            status=gbif_result.status,
-            latency_ms=gbif_result.latency_ms,
-            error_category=gbif_result.error_category,
-        )
-
+        alternatives_payload = _serialize_candidates(provider_result.candidates[1:5])
+        gbif_matched = bool(top_gbif and top_gbif.matched)
         scientific_name = (
-            gbif_result.scientific_name
-            if gbif_result.matched and gbif_result.scientific_name
+            top_gbif.scientific_name
+            if gbif_matched and top_gbif and top_gbif.scientific_name
             else top.scientific_name
         )
-        family = (gbif_result.family if gbif_result.matched else None) or top.family
-        genus = (gbif_result.genus if gbif_result.matched else None) or top.genus
-        taxonomic_rank = gbif_result.taxonomic_rank if gbif_result.matched else "species"
-        gbif_taxon_key = gbif_result.gbif_taxon_key if gbif_result.matched else None
+        family = (top_gbif.family if gbif_matched and top_gbif else None) or top.family
+        genus = (top_gbif.genus if gbif_matched and top_gbif else None) or top.genus
+        taxonomic_rank = (
+            top_gbif.taxonomic_rank if gbif_matched and top_gbif else "species"
+        )
+        gbif_taxon_key = top_gbif.gbif_taxon_key if gbif_matched and top_gbif else None
 
         species_row = botanical_repository.upsert_botanical_species(
             db,
@@ -203,7 +293,7 @@ class BotanicalIdentificationService:
             plantnet_reference=top.plantnet_reference,
         )
 
-        provider_label = "consolidated" if gbif_result.matched else "plantnet"
+        provider_label = "consolidated" if gbif_matched else "plantnet"
         botanical_repository.insert_plant_identification(
             db,
             analysis_id=analysis_id,
@@ -212,6 +302,7 @@ class BotanicalIdentificationService:
             confidence_score=top_score_dec,
             alternatives=alternatives_payload,
             raw_response=provider_result.sanitized_response,
+            reconciliation_report=reconciliation.to_dict(),
         )
 
         return ConsolidatedIdentification(
@@ -226,8 +317,9 @@ class BotanicalIdentificationService:
             gbif_taxon_key=species_row.gbif_taxon_key,
             confidence_score=top_score_dec,
             alternatives=alternatives_payload,
-            notice=(
-                "Identificacao provavel consolidada via Pl@ntNet e GBIF. "
-                "A pontuacao representa probabilidade visual, nao certeza botanica absoluta."
-            ),
+            notice=reconciliation.summary_notice,
+            divergence_detected=reconciliation.divergence_detected,
+            reconciliation=reconciliation,
+            synonyms=list(top_gbif.synonyms) if top_gbif else [],
+            vernacular_names=list(top_gbif.vernacular_names) if top_gbif else [],
         )

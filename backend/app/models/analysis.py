@@ -6,6 +6,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -70,6 +71,15 @@ class PlantAnalysis(Base):
         nullable=True,
     )
     confidence_score: Mapped[Decimal | None] = mapped_column(Numeric(5, 4), nullable=True)
+    user_declared_common_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    user_declared_scientific_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    user_declared_cultivar: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    taxonomic_divergence_detected: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        server_default=text("FALSE"),
+    )
+    idempotency_key: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -124,6 +134,14 @@ class PlantImage(Base):
             "file_size > 0 AND file_size <= 20971520",
             name="file_size_bounds",
         ),
+        CheckConstraint(
+            "capture_role IN ('detail', 'overview', 'legacy')",
+            name="capture_role_valid",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(quality_metrics) = 'object'",
+            name="quality_metrics_is_object",
+        ),
         Index("ix_plant_images_analysis_id", "analysis_id"),
     )
 
@@ -138,9 +156,19 @@ class PlantImage(Base):
         nullable=False,
     )
     image_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    capture_role: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        server_default=text("'legacy'"),
+    )
     storage_path: Mapped[str] = mapped_column(String(512), nullable=False)
     mime_type: Mapped[str] = mapped_column(String(64), nullable=False)
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    quality_metrics: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -202,6 +230,11 @@ class PlantIdentification(Base):
         server_default=text("'[]'::jsonb"),
     )
     raw_response: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    reconciliation_report: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -279,6 +312,26 @@ class HealthDiagnostic(Base):
         server_default=text("'[]'::jsonb"),
     )
     confidence_level: Mapped[str] = mapped_column(String(16), nullable=False)
+    morphological_profile: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'{}'::jsonb"),
+    )
+    nutritional_hypotheses: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'[]'::jsonb"),
+    )
+    alternative_hypotheses: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'[]'::jsonb"),
+    )
+    scientific_references: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'[]'::jsonb"),
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -342,7 +395,7 @@ class AIProviderLog(Base):
     __tablename__ = "ai_provider_logs"
     __table_args__ = (
         CheckConstraint(
-            "provider IN ('gemini', 'grok', 'plantnet', 'gbif')",
+            "provider IN ('gemini', 'grok', 'plantnet', 'gbif', 'pubmed', 'eppo')",
             name="provider_valid",
         ),
         CheckConstraint(

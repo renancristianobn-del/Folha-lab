@@ -59,7 +59,13 @@ class BotanicalIdentificationProvider(Protocol):
         mime_type: str,
         image_type: str,
     ) -> IdentificationProviderResult:
-        """Return normalized candidate species with confidence scores."""
+        """Return normalized candidate species with confidence scores for a single image."""
+
+    def identify_many(
+        self,
+        images: list[tuple[bytes, str, str]],
+    ) -> IdentificationProviderResult:
+        """Return normalized candidate species using multiple photos of the same plant."""
 
 
 class PlantNetClient:
@@ -84,6 +90,13 @@ class PlantNetClient:
         mime_type: str,
         image_type: str,
     ) -> IdentificationProviderResult:
+        return self.identify_many([(image_bytes, mime_type, image_type)])
+
+    def identify_many(
+        self,
+        images: list[tuple[bytes, str, str]],
+    ) -> IdentificationProviderResult:
+        """Identify a plant using 1..5 photographs of the same individual (Pl@ntNet v2)."""
         if not self._api_key:
             return IdentificationProviderResult(
                 provider="plantnet",
@@ -93,7 +106,26 @@ class PlantNetClient:
                 error_category="provider_unconfigured",
             )
 
-        organ = PLANTNET_ORGAN_MAP.get(image_type, "auto")
+        if not images:
+            return IdentificationProviderResult(
+                provider="plantnet",
+                status="error",
+                latency_ms=0,
+                candidates=[],
+                error_category="empty_images",
+            )
+
+        bounded_images = images[:5]
+        multipart_files = [
+            ("images", (f"plant_{idx + 1}.jpg", img_bytes, mime))
+            for idx, (img_bytes, mime, _) in enumerate(bounded_images)
+        ]
+        organs_payload = {
+            "organs": [
+                PLANTNET_ORGAN_MAP.get(img_type, "auto")
+                for _, _, img_type in bounded_images
+            ]
+        }
         endpoint = f"{self._base_url}/identify/{self._project}"
         started = time.perf_counter()
 
@@ -104,8 +136,8 @@ class PlantNetClient:
                 response = client.post(
                     endpoint,
                     params={"api-key": self._api_key, "lang": "pt"},
-                    files=[("images", ("plant.jpg", image_bytes, mime_type))],
-                    data={"organs": organ},
+                    files=multipart_files,
+                    data=organs_payload,
                 )
             finally:
                 if should_close:

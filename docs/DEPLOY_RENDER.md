@@ -112,12 +112,17 @@ Em desenvolvimento local e testes automatizados, utilize `STORAGE_BACKEND=local`
 
 ---
 
-## 5. Procedimento de Deploy
+## 5. Procedimento de Deploy Progressivo (Expand-and-Contract — Vercel ↔ Render)
 
+Como **Vercel** (~45–60s) e **Render** (~2–4 min) executam deploys independentes a partir de `origin/main`, mudanças de contrato de upload (1 fotografia → 2 fotografias na Fase 7) seguem implantação progressiva em duas etapas sem janela de incompatibilidade e sem reduzir o rigor científico:
+
+1. **Etapa 1 — Backend (Expand) na Render:** publicar o backend da Fase 7 expondo `upload_contract: "dual_photo_v2"` em `GET /api/v1/health`. O contrato canônico exige `detail_image` + `overview_image` (retornando `422` se faltar uma delas); apenas clientes legados em abas antigas enviando exclusivamente `file` entram no modo transitório com cabeçalhos `Deprecation: true` e `X-FolhaLab-Upload-Contract: legacy-single-photo-deprecated`, aplicando o mesmo gate de qualidade e nunca promovendo confiança alta (`dual_photo_provided=False`).
+2. **Confirmação de ativação na Render:** aguardar `GET https://<api>/api/v1/health` retornar `upload_contract: "dual_photo_v2"` e `GET https://<api>/api/v1/health/db` retornar `200 OK` (`database_target: "neon"`).
+3. **Etapa 2 — Frontend (Switch) na Vercel:** publicar o frontend da Fase 7 (formulário obrigatório de duas fotografias + relatório de 11 seções) somente após a Render estar servindo `dual_photo_v2`. Como defesa adicional contra rollbacks, `frontend/src/services/analyses.ts` traduz um eventual `422` de campo `file` ausente em aviso temporário de atualização (`503`) preservando as duas fotos selecionadas.
+4. **Etapa 3 — Limpeza futura (Contract):** após validação em produção e ausência de clientes legados, remover o campo transitório `file` e, mediante autorização específica, versionar/aplicar a migration aditiva `0004_phase7_multimodal_rag` no Neon.
+
+### Checklist operacional padrão
 1. Publicar o commit aprovado em `origin/main` e confirmar CI verde no GitHub Actions.
-2. Configurar as variáveis obrigatórias no Web Service `backend` na Render e acionar o deploy.
-3. Verificar `GET https://<api>/api/v1/health` (`200 OK`) e `GET https://<api>/api/v1/health/db` (`200 OK`, `database_target: "neon"`).
-4. Configurar `NEXT_PUBLIC_API_URL` na Vercel (`rootDir: frontend`) e acionar o build/deploy.
-5. Vincular `api.folhalab.com.br` na Render e `www.folhalab.com.br` (+ redirect de apex) na Vercel, ajustando `CORS_ORIGINS=https://www.folhalab.com.br` e `AUTH_COOKIE_SAMESITE=lax`.
-6. Validar na Render `STORAGE_BACKEND=imagekit`, `IMAGEKIT_PRIVATE_KEY`, `IMAGEKIT_PUBLIC_KEY` e `IMAGEKIT_URL_ENDPOINT` (além de `PYTHON_VERSION=3.11.9`).
-7. Validar ponta a ponta: cadastro → login → upload de foto privada no ImageKit → identificação Pl@ntNet/GBIF → diagnóstico Gemini (ou fallback Grok) → exibição de imagem autenticada via `GET /api/v1/analyses/{id}/images/{img_id}` → refresh → logout.
+2. Verificar `GET https://<api>/api/v1/health` (`200 OK`, `upload_contract: "dual_photo_v2"`) e `GET https://<api>/api/v1/health/db` (`200 OK`, `database_target: "neon"`).
+3. Validar na Render `STORAGE_BACKEND=imagekit`, `IMAGEKIT_PRIVATE_KEY`, `IMAGEKIT_PUBLIC_KEY`, `IMAGEKIT_URL_ENDPOINT` e `PYTHON_VERSION=3.11.9`.
+4. Quando os domínios próprios estiverem ativos, vincular `api.folhalab.com.br` na Render e `www.folhalab.com.br` (+ redirect de apex) na Vercel, ajustando `CORS_ORIGINS=https://www.folhalab.com.br` e `AUTH_COOKIE_SAMESITE=lax`.
