@@ -33,7 +33,7 @@ export class ApiClientError extends Error {
 export function classifyHttpStatus(status: number): ApiErrorKind {
   if (status === 401) return "auth";
   if (status === 403) return "csrf";
-  if (status === 400 || status === 413 || status === 422) return "validation";
+  if (status === 400 || status === 413 || status === 415 || status === 422) return "validation";
   if (status === 429) return "rate_limit";
   if (status === 502) return "storage";
   if (status >= 500) return "server";

@@ -12,6 +12,19 @@ const UPLOAD_ANALYSIS_TIMEOUT_MS = 95_000;
 
 let inFlightRefresh: Promise<void> | null = null;
 
+function generateClientRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `flreq-${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
+  }
+  return `flreq-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function logUploadStage(stage: string, meta: Record<string, string | number | boolean | null>): void {
+  if (typeof console !== "undefined" && typeof console.info === "function") {
+    console.info("[FolhaLab:upload]", stage, meta);
+  }
+}
+
 function runSingleFlightRefresh(): Promise<void> {
   if (!inFlightRefresh) {
     inFlightRefresh = refreshAuthSession()
@@ -33,6 +46,8 @@ function fallbackMessageForStatus(status: number): string {
       return "Validação de segurança ou permissão recusada pelo servidor (HTTP 403). Recarregue a página e tente novamente.";
     case 413:
       return "Uma das imagens excede o limite máximo de 10 MB permitido pelo servidor.";
+    case 415:
+      return "Tipo de mídia não suportado pelo servidor (HTTP 415). Envie fotografias em JPEG, PNG ou WebP.";
     case 422:
       return "As fotografias enviadas não passaram na validação de formato, integridade ou qualidade mínima.";
     case 429:
@@ -95,6 +110,7 @@ async function parseApiError(response: Response): Promise<{
 interface AnalysesFetchOptions {
   timeoutMs?: number;
   allowRefreshRetry?: boolean;
+  requestId?: string;
 }
 
 async function analysesFetch<T>(
@@ -102,7 +118,7 @@ async function analysesFetch<T>(
   init?: RequestInit,
   options: AnalysesFetchOptions = {}
 ): Promise<T> {
-  const { timeoutMs = DEFAULT_READ_TIMEOUT_MS, allowRefreshRetry = true } = options;
+  const { timeoutMs = DEFAULT_READ_TIMEOUT_MS, allowRefreshRetry = true, requestId } = options;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -114,6 +130,7 @@ async function analysesFetch<T>(
       headers: {
         Accept: "application/json",
         "X-Requested-With": "XMLHttpRequest",
+        ...(requestId ? { "X-Request-ID": requestId } : {}),
         ...init?.headers,
       },
       cache: "no-store",
@@ -121,14 +138,23 @@ async function analysesFetch<T>(
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
+      if (requestId) {
+        logUploadStage("upload_timeout", { requestId, timeoutMs });
+      }
       throw new ApiClientError(
         "O processamento das fotografias excedeu o tempo limite. O servidor pode estar inicializando ou sobrecarregado; tente novamente em instantes.",
         0,
         "timeout"
       );
     }
+    if (requestId) {
+      logUploadStage("upload_network_error", {
+        requestId,
+        errorType: err instanceof Error ? err.name : "unknown",
+      });
+    }
     throw new ApiClientError(
-      "Não foi possível conectar ao servidor do FolhaLab. Verifique sua conexão ou tente novamente em alguns segundos.",
+      "Não foi possível conectar ao servidor do FolhaLab. Verifique sua conexão ou, no Safari iOS, confira se cookies entre sites não estão bloqueando a sessão.",
       0,
       "network"
     );
@@ -150,13 +176,21 @@ async function analysesFetch<T>(
     return await analysesFetch<T>(path, init, {
       timeoutMs,
       allowRefreshRetry: false,
+      requestId,
     });
   }
 
   if (!response.ok) {
     const parsed = await parseApiError(response);
     const effectiveStatus = parsed.overrideStatus ?? response.status;
+    if (requestId) {
+      logUploadStage("upload_http_error", { requestId, status: effectiveStatus });
+    }
     throw new ApiClientError(parsed.message, effectiveStatus, classifyHttpStatus(effectiveStatus));
+  }
+
+  if (requestId) {
+    logUploadStage("upload_success", { requestId, status: response.status });
   }
 
   try {
@@ -202,11 +236,22 @@ export function uploadPlantAnalysis(
     formData.append("user_declared_cultivar", payload.userDeclaredCultivar.trim());
   }
 
+  const requestId = generateClientRequestId();
   const headers: Record<string, string> = {};
   if (payload.idempotencyKey?.trim()) {
     headers["Idempotency-Key"] = payload.idempotencyKey.trim();
   }
 
+  logUploadStage("upload_start", {
+    requestId,
+    detailBytes: payload.detailImage.size,
+    detailType: payload.detailImage.type || "unknown",
+    overviewBytes: payload.overviewImage.size,
+    overviewType: payload.overviewImage.type || "unknown",
+    hasIdempotencyKey: Boolean(headers["Idempotency-Key"]),
+  });
+
+  // Never set Content-Type manually so the browser generates the multipart boundary cleanly
   return analysesFetch<PlantAnalysisDetail>(
     "/analyses/upload",
     {
@@ -214,7 +259,7 @@ export function uploadPlantAnalysis(
       body: formData,
       headers,
     },
-    { timeoutMs: UPLOAD_ANALYSIS_TIMEOUT_MS }
+    { timeoutMs: UPLOAD_ANALYSIS_TIMEOUT_MS, requestId }
   );
 }
 

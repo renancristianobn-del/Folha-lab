@@ -46,6 +46,12 @@ export interface TaxonomicReconciliation {
   confidence_tier: "high" | "moderate" | "low" | "inconclusive" | string;
   raw_provider_score: number | null;
   top_margin: number | null;
+  evidence_support_index?: number | null;
+  calibrated_probability?: number | null;
+  calibration_status?: "not_empirically_validated" | "experimental" | "empirically_validated" | string;
+  calibration_note?: string | null;
+  missing_evidences?: string[];
+  evidence_breakdown?: Record<string, unknown>;
   divergence_detected: boolean;
   user_alignment: string;
   user_declared_resolved_scientific_name: string | null;
@@ -55,6 +61,15 @@ export interface TaxonomicReconciliation {
   limitations: string[];
   requires_new_photos: boolean;
   summary_notice: string;
+}
+
+export interface ProviderExecutionSummary {
+  provider: string;
+  model: string | null;
+  operation: string;
+  status: string;
+  latency_ms: number;
+  error_category: string | null;
 }
 
 export interface BotanicalAlternative {
@@ -176,7 +191,9 @@ export interface PlantAnalysisDetail extends PlantAnalysisSummary {
   diagnosis_provider?: string | null;
   diagnosis_model?: string | null;
   diagnosis_used_fallback?: boolean;
+  diagnosis_error_category?: string | null;
   diagnosis_notice?: string | null;
+  providers_participated?: ProviderExecutionSummary[];
   reconciliation?: TaxonomicReconciliation | null;
   images: PlantImageSummary[];
   alternatives: BotanicalAlternative[];

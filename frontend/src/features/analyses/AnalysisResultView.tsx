@@ -58,8 +58,70 @@ const QUALITATIVE_CONFIDENCE: Record<string, string> = {
 const PROVIDER_LABELS: Record<string, string> = {
   gemini: "IA Multimodal · Gemini",
   grok: "IA Multimodal · Grok (xAI)",
-  preliminary_visual: "Triagem visual preliminar",
+  preliminary_visual: "Triagem visual preliminar (limitada)",
 };
+
+const CALIBRATION_STATUS_LABEL: Record<string, string> = {
+  not_empirically_validated: "Indisponível até validação empírica",
+  experimental: "Experimental (corpus insuficiente)",
+  empirically_validated: "Validada empiricamente",
+};
+
+const PROVIDER_DISPLAY_NAME: Record<string, string> = {
+  plantnet: "Pl@ntNet",
+  gbif: "GBIF",
+  gemini: "Gemini",
+  grok: "Grok (xAI)",
+  pubmed: "PubMed",
+  eppo: "EPPO",
+};
+
+function summarizeProviders(analysis: PlantAnalysisDetail): Array<{
+  name: string;
+  state: string;
+  tone: "ok" | "warn" | "muted";
+}> {
+  const logs = analysis.providers_participated ?? [];
+  const byProvider = new Map<string, typeof logs>();
+  for (const item of logs) {
+    const list = byProvider.get(item.provider) ?? [];
+    list.push(item);
+    byProvider.set(item.provider, list);
+  }
+
+  const rows: Array<{ name: string; state: string; tone: "ok" | "warn" | "muted" }> = [];
+  const coreOrder = ["plantnet", "gbif", "gemini", "grok"];
+  for (const key of coreOrder) {
+    const entries = byProvider.get(key) ?? [];
+    const name = PROVIDER_DISPLAY_NAME[key] ?? key;
+    if (entries.length === 0) {
+      if (key === "grok" && analysis.diagnosis_provider === "gemini") {
+        rows.push({ name, state: "Não acionado (Gemini concluiu)", tone: "muted" });
+      } else {
+        rows.push({ name, state: "Não participou", tone: "muted" });
+      }
+      continue;
+    }
+    const okEntry = entries.find((e) => e.status === "success" || e.status === "fallback_success");
+    if (okEntry) {
+      const suffix = okEntry.status === "fallback_success" ? " (fallback)" : "";
+      rows.push({
+        name,
+        state: `Concluído${suffix} · ${okEntry.latency_ms} ms`,
+        tone: "ok",
+      });
+    } else {
+      const last = entries[entries.length - 1];
+      const reason = last.error_category || last.status;
+      rows.push({
+        name,
+        state: `Falha (${reason}) · ${last.latency_ms} ms`,
+        tone: "warn",
+      });
+    }
+  }
+  return rows;
+}
 
 const NUTRITIONAL_STATUS_LABEL: Record<string, string> = {
   compatible_symptom: "Sintoma compatível",
@@ -162,14 +224,32 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
     .filter(Boolean)
     .join(" · ");
 
+  const isPreliminaryOnly = analysis.diagnosis_provider === "preliminary_visual";
+  const supportIndexText = formatPercent(reconciliation?.evidence_support_index ?? null);
+  const calibratedProbText =
+    reconciliation?.calibration_status === "empirically_validated" &&
+    reconciliation?.calibrated_probability !== null &&
+    reconciliation?.calibrated_probability !== undefined
+      ? formatPercent(reconciliation.calibrated_probability)
+      : null;
+  const calibrationLabel =
+    CALIBRATION_STATUS_LABEL[reconciliation?.calibration_status ?? "not_empirically_validated"] ??
+    "Indisponível até validação empírica";
+  const missingEvidences = reconciliation?.missing_evidences ?? [];
+  const providerSummaryRows =
+    (analysis.providers_participated?.length ?? 0) > 0 ? summarizeProviders(analysis) : [];
+
   return (
     <article className="space-y-6 rounded-2xl border border-graphite-200 bg-white p-5 shadow-sm sm:p-7">
-      {/* SECTION 1 & 2: BOTANICAL IDENTIFICATION + CALIBRATED CONFIDENCE */}
+      {/* SECTION 1 & 2: BOTANICAL IDENTIFICATION + 3 SEPARATED CONFIDENCE INDICATORS */}
       <header className="space-y-4 border-b border-graphite-200 pb-6">
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-start">
           <div className="space-y-1">
             <p className="text-xs font-semibold uppercase tracking-[0.16em] text-leaf-600">
-              Relatório científico · {new Date(analysis.created_at).toLocaleString("pt-BR")}
+              {isPreliminaryOnly
+                ? "Triagem visual preliminar (limitada)"
+                : "Relatório multimodal científico"}{" "}
+              · {new Date(analysis.created_at).toLocaleString("pt-BR")}
             </p>
             <h2 className="text-2xl font-semibold tracking-tight text-forest-950 sm:text-3xl">
               {analysis.common_name || analysis.scientific_name || "Identificação não conclusiva"}
@@ -351,6 +431,84 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
                   </span>
                 )}
               </div>
+
+              {/* 3 Separated Taxonomic Confidence Indicators */}
+              <div className="mt-3 grid gap-2.5 sm:grid-cols-3">
+                <div className="rounded-lg border border-graphite-200 bg-graphite-50/70 p-2.5">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-graphite-500">
+                    Score Pl@ntNet (bruto)
+                  </p>
+                  <p className="mt-1 text-base font-semibold text-forest-950">
+                    {rawScoreText ?? "—"}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-graphite-500">
+                    Similaridade visual bruta; não equivale a probabilidade de acerto.
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-leaf-500/30 bg-leaf-100/30 p-2.5">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-forest-900">
+                    Sustentação taxonômica
+                  </p>
+                  <p className="mt-1 text-base font-semibold text-forest-950">
+                    {tierBadge.label}
+                    {supportIndexText ? ` (${supportIndexText})` : ""}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-graphite-600">
+                    Índice composto de evidências independentes (sem dupla contagem).
+                  </p>
+                </div>
+
+                <div className="rounded-lg border border-slate-200 bg-slate-50 p-2.5">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                    Probabilidade calibrada
+                  </p>
+                  <p className="mt-1 text-sm font-semibold text-slate-900">
+                    {calibratedProbText ?? calibrationLabel}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-slate-600">
+                    {calibratedProbText
+                      ? "Calibrada sobre corpus rotulado."
+                      : "Aguarda corpus fotográfico rotulado por especialistas."}
+                  </p>
+                </div>
+              </div>
+
+              {missingEvidences.length > 0 && (
+                <div className="mt-2.5 rounded-lg border border-amber-200/80 bg-amber-50/60 px-3 py-2 text-[11px] text-amber-950">
+                  <strong>Evidências ausentes (reduzem a sustentação):</strong>{" "}
+                  {missingEvidences.join("; ")}.
+                </div>
+              )}
+
+              {providerSummaryRows.length > 0 && (
+                <div className="mt-3 rounded-lg border border-graphite-200/80 bg-white p-2.5">
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-graphite-500">
+                    Provedores participantes nesta execução
+                  </p>
+                  <div className="mt-1.5 grid gap-1.5 sm:grid-cols-2">
+                    {providerSummaryRows.map((row) => (
+                      <div
+                        key={row.name}
+                        className="flex items-center justify-between gap-2 rounded bg-graphite-50 px-2 py-1 text-[11px]"
+                      >
+                        <span className="font-semibold text-forest-950">{row.name}</span>
+                        <span
+                          className={
+                            row.tone === "ok"
+                              ? "text-emerald-800"
+                              : row.tone === "warn"
+                                ? "text-amber-900"
+                                : "text-graphite-500"
+                          }
+                        >
+                          {row.state}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
                 <div className="rounded-lg bg-emerald-50/60 p-3">

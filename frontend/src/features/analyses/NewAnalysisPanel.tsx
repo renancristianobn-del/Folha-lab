@@ -13,13 +13,25 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
+import {
+  ClientImagePreparationError,
+  MAX_RAW_CLIENT_FILE_BYTES,
+  MOBILE_RESIZE_TRIGGER_BYTES,
+  prepareUploadImage,
+} from "@/lib/imagePrepare";
 import { ApiClientError } from "@/services/auth";
 import { uploadPlantAnalysis } from "@/services/analyses";
 import type { PlantAnalysisDetail } from "@/types/analysis";
 
-const ALLOWED_CLIENT_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
-const ALLOWED_CLIENT_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
-const MAX_CLIENT_SIZE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_CLIENT_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/heic",
+  "image/heif",
+]);
+const ALLOWED_CLIENT_EXTENSIONS = /\.(jpe?g|png|webp|heic|heif)$/i;
+const HEIC_TYPES_OR_EXT = /(image\/hei[cf]|\.(heic|heif)$)/i;
 const RECOMMENDED_MIN_PX = 600;
 
 interface PhotoSlotState {
@@ -27,6 +39,8 @@ interface PhotoSlotState {
   previewUrl: string | null;
   dimensions: { width: number; height: number } | null;
   qualityWarning: string | null;
+  optimizationNote: string | null;
+  isPreparing: boolean;
   error: string | null;
   isDragging: boolean;
 }
@@ -36,6 +50,8 @@ const EMPTY_SLOT: PhotoSlotState = {
   previewUrl: null,
   dimensions: null,
   qualityWarning: null,
+  optimizationNote: null,
+  isPreparing: false,
   error: null,
   isDragging: false,
 };
@@ -112,15 +128,18 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
     return () => clearInterval(timer);
   }, [isUploading]);
 
-  function validateFile(file: File): string | null {
-    const hasAllowedType = file.type
-      ? ALLOWED_CLIENT_TYPES.has(file.type)
-      : ALLOWED_CLIENT_EXTENSIONS.test(file.name);
+  function validateFileFast(file: File): string | null {
+    const declaredType = (file.type || "").toLowerCase().trim();
+    // Allow empty type + extensionless Android content:// files to proceed to magic-byte inspection
+    const hasExtension = /\.[^/.]+$/.test(file.name || "");
+    const hasAllowedType = declaredType
+      ? ALLOWED_CLIENT_TYPES.has(declaredType)
+      : !hasExtension || ALLOWED_CLIENT_EXTENSIONS.test(file.name);
     if (!hasAllowedType) {
       return "Formato não suportado. Utilize JPEG, PNG ou WebP.";
     }
-    if (file.size <= 0 || file.size > MAX_CLIENT_SIZE_BYTES) {
-      return "O arquivo deve ter entre 1 byte e 10 MB.";
+    if (file.size <= 0 || file.size > MAX_RAW_CLIENT_FILE_BYTES) {
+      return "O arquivo deve ter entre 1 byte e 25 MB.";
     }
     return null;
   }
@@ -131,39 +150,126 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
 
     if (!file) return;
 
-    const err = validateFile(file);
-    if (err) {
-      setter((prev) => ({ ...prev, error: err, isDragging: false }));
+    const fastErr = validateFileFast(file);
+    if (fastErr) {
+      setter((prev) => ({ ...prev, error: fastErr, isDragging: false, isPreparing: false }));
       return;
     }
 
-    const previewUrl = URL.createObjectURL(file);
-    setIdempotencyKey(generateIdempotencyKey());
-    setter((prev) => {
-      if (prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
-      return {
-        file,
-        previewUrl,
-        dimensions: null,
-        qualityWarning: null,
-        error: null,
-        isDragging: false,
-      };
-    });
+    const declaredType = (file.type || "").toLowerCase().trim();
+    const needsAsyncPreparation =
+      file.size > MOBILE_RESIZE_TRIGGER_BYTES ||
+      !declaredType ||
+      HEIC_TYPES_OR_EXT.test(declaredType) ||
+      HEIC_TYPES_OR_EXT.test(file.name || "");
 
-    void probeImageDimensions(previewUrl).then((dims) => {
-      if (!dims) return;
-      const minSide = Math.min(dims.width, dims.height);
-      const warning =
-        minSide > 0 && minSide < RECOMMENDED_MIN_PX
-          ? `Resolução baixa (${dims.width}×${dims.height} px). Recomenda-se ao menos 800 px para melhor identificação.`
-          : null;
-      setter((prev) =>
-        prev.previewUrl === previewUrl
-          ? { ...prev, dimensions: dims, qualityWarning: warning }
-          : prev
-      );
-    });
+    if (!needsAsyncPreparation) {
+      const previewUrl = URL.createObjectURL(file);
+      setIdempotencyKey(generateIdempotencyKey());
+      setter((prev) => {
+        if (prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+        return {
+          file,
+          previewUrl,
+          dimensions: null,
+          qualityWarning: null,
+          optimizationNote: null,
+          isPreparing: false,
+          error: null,
+          isDragging: false,
+        };
+      });
+
+      // Snapshot bytes in memory in background so mobile OS camera handles are never evicted
+      void prepareUploadImage(file)
+        .then((prepared) => {
+          setter((prev) =>
+            prev.previewUrl === previewUrl ? { ...prev, file: prepared.file } : prev
+          );
+        })
+        .catch(() => {
+          // Keep validated file if background snapshot fails
+        });
+
+      void probeImageDimensions(previewUrl).then((dims) => {
+        if (!dims) return;
+        const minSide = Math.min(dims.width, dims.height);
+        const warning =
+          minSide > 0 && minSide < RECOMMENDED_MIN_PX
+            ? `Resolução baixa (${dims.width}×${dims.height} px). Recomenda-se ao menos 800 px para melhor identificação.`
+            : null;
+        setter((prev) =>
+          prev.previewUrl === previewUrl
+            ? { ...prev, dimensions: dims, qualityWarning: warning }
+            : prev
+        );
+      });
+      return;
+    }
+
+    // Large mobile camera shot, extensionless Android URI, or HEIC/HEIF -> prepare safely before submit
+    setter((prev) => ({
+      ...prev,
+      isPreparing: true,
+      error: null,
+      optimizationNote: null,
+      isDragging: false,
+    }));
+
+    void prepareUploadImage(file)
+      .then((prepared) => {
+        const previewUrl = URL.createObjectURL(prepared.file);
+        setIdempotencyKey(generateIdempotencyKey());
+        const dims =
+          prepared.width && prepared.height
+            ? { width: prepared.width, height: prepared.height }
+            : null;
+        const note = prepared.wasConvertedFromHeic
+          ? `Convertida de HEIC para JPEG (${Math.max(1, Math.round(prepared.preparedSizeBytes / 1024))} KB)`
+          : prepared.wasNormalized
+            ? `Otimizada para envio móvel (${Math.max(1, Math.round(prepared.preparedSizeBytes / 1024))} KB)`
+            : null;
+        setter((prev) => {
+          if (prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+          return {
+            file: prepared.file,
+            previewUrl,
+            dimensions: dims,
+            qualityWarning: null,
+            optimizationNote: note,
+            isPreparing: false,
+            error: null,
+            isDragging: false,
+          };
+        });
+        if (!dims) {
+          void probeImageDimensions(previewUrl).then((probed) => {
+            if (!probed) return;
+            const minSide = Math.min(probed.width, probed.height);
+            const warning =
+              minSide > 0 && minSide < RECOMMENDED_MIN_PX
+                ? `Resolução baixa (${probed.width}×${probed.height} px). Recomenda-se ao menos 800 px para melhor identificação.`
+                : null;
+            setter((prev) =>
+              prev.previewUrl === previewUrl
+                ? { ...prev, dimensions: probed, qualityWarning: warning }
+                : prev
+            );
+          });
+        }
+      })
+      .catch((err: unknown) => {
+        const msg =
+          err instanceof ClientImagePreparationError
+            ? err.message
+            : "Não foi possível preparar a fotografia selecionada. Tente novamente com JPEG, PNG ou WebP.";
+        setter((prev) => ({
+          ...prev,
+          file: null,
+          isPreparing: false,
+          error: msg,
+        }));
+      });
   }
 
   function clearSlot(slot: "detail" | "overview") {
@@ -271,9 +377,9 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
           ref={inputRef}
           id={inputId}
           type="file"
-          accept="image/jpeg,image/png,image/webp"
+          accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.jpg,.jpeg,.png,.webp,.heic,.heif"
           onChange={handleChange}
-          disabled={isUploading}
+          disabled={isUploading || state.isPreparing}
           className="sr-only"
         />
 
@@ -344,12 +450,25 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
               </div>
             </div>
 
+            {state.optimizationNote && (
+              <p className="rounded-lg bg-emerald-50 px-2.5 py-1 text-[11px] font-medium text-emerald-900">
+                {state.optimizationNote}
+              </p>
+            )}
+
             {state.qualityWarning && (
               <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>{state.qualityWarning}</span>
               </div>
             )}
+          </div>
+        ) : state.isPreparing ? (
+          <div className="mt-3 flex flex-col items-center justify-center rounded-xl border border-leaf-500/30 bg-leaf-100/30 px-3 py-8 text-center">
+            <Loader2 className="h-5 w-5 animate-spin text-forest-800" aria-hidden="true" />
+            <p className="mt-2 text-xs font-medium text-forest-950">
+              Otimizando fotografia para envio...
+            </p>
           </div>
         ) : (
           <div className="mt-3 flex flex-col items-center rounded-xl border border-graphite-200/70 bg-white/80 px-3 py-4 text-center">
@@ -379,7 +498,11 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
     );
   }
 
-  const readyToSubmit = Boolean(detailSlot.file && overviewSlot.file) && !isUploading;
+  const readyToSubmit =
+    Boolean(detailSlot.file && overviewSlot.file) &&
+    !isUploading &&
+    !detailSlot.isPreparing &&
+    !overviewSlot.isPreparing;
 
   return (
     <div className="rounded-2xl border border-graphite-200 bg-white p-5 shadow-sm sm:p-6">
