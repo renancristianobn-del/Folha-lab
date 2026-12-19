@@ -21,8 +21,17 @@ function makeJpegFile(name = "folha.jpg", sizeBytes = 1024): File {
   return new File([bytes], name, { type: "image/jpeg" });
 }
 
-describe("Upload & Analysis E2E Error Classification", () => {
-  it("builds FormData without manual Content-Type, includes credentials and CSRF header, and succeeds", async () => {
+function makeDualPayload() {
+  return {
+    detailImage: makeJpegFile("detalhe.jpg"),
+    overviewImage: makeJpegFile("geral.jpg"),
+    userDeclaredCommonName: "Alface americana",
+    idempotencyKey: "fl-test-idem-0001",
+  };
+}
+
+describe("Upload & Analysis E2E Error Classification (Dual-Photo Phase 7)", () => {
+  it("builds dual-photo FormData without manual Content-Type, includes credentials, CSRF & Idempotency-Key headers, and succeeds", async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
@@ -30,15 +39,16 @@ describe("Upload & Analysis E2E Error Classification", () => {
           user_id: "usr-1",
           status: "completed",
           botanical_species_id: "sp-1",
-          scientific_name: "Monstera deliciosa",
-          common_name: "Costela-de-adão",
-          family: "Araceae",
-          genus: "Monstera",
+          scientific_name: "Lactuca sativa",
+          common_name: "Alface americana",
+          family: "Asteraceae",
+          genus: "Lactuca",
           confidence_score: "0.91",
           thumbnail_url: "/api/v1/analyses/ana-e2e-1/images/img-1",
+          image_count: 2,
           created_at: "2026-12-19T12:00:00Z",
           updated_at: "2026-12-19T12:00:00Z",
-          gbif_taxon_key: 2868241,
+          gbif_taxon_key: 3140497,
           taxonomic_rank: "species",
           identification_provider: "consolidated",
           identification_notice: "Identificação provável consolidada.",
@@ -50,9 +60,19 @@ describe("Upload & Analysis E2E Error Classification", () => {
             {
               id: "img-1",
               image_type: "leaf",
+              capture_role: "detail",
               mime_type: "image/jpeg",
               file_size: 1024,
               image_url: "/api/v1/analyses/ana-e2e-1/images/img-1",
+              created_at: "2026-12-19T12:00:00Z",
+            },
+            {
+              id: "img-2",
+              image_type: "whole_plant",
+              capture_role: "overview",
+              mime_type: "image/jpeg",
+              file_size: 1024,
+              image_url: "/api/v1/analyses/ana-e2e-1/images/img-2",
               created_at: "2026-12-19T12:00:00Z",
             },
           ],
@@ -66,20 +86,26 @@ describe("Upload & Analysis E2E Error Classification", () => {
     global.fetch = fetchMock as unknown as typeof fetch;
 
     const onCreated = vi.fn();
-    const createObjUrl = vi.fn().mockReturnValue("blob:preview-1");
+    const createObjUrl = vi
+      .fn()
+      .mockReturnValueOnce("blob:preview-detail")
+      .mockReturnValueOnce("blob:preview-overview");
     URL.createObjectURL = createObjUrl;
     URL.revokeObjectURL = vi.fn();
 
     const { container } = render(<NewAnalysisPanel onAnalysisCreated={onCreated} />);
-    const input = container.querySelector<HTMLInputElement>("#plant-photo-input");
-    expect(input).not.toBeNull();
+    const detailInput = container.querySelector<HTMLInputElement>("#plant-detail-input");
+    const overviewInput = container.querySelector<HTMLInputElement>("#plant-overview-input");
+    expect(detailInput).not.toBeNull();
+    expect(overviewInput).not.toBeNull();
 
-    const file = makeJpegFile();
-    fireEvent.change(input!, { target: { files: [file] } });
-    expect(createObjUrl).toHaveBeenCalledTimes(1);
-    expect(screen.getByText("folha.jpg")).toBeInTheDocument();
+    fireEvent.change(detailInput!, { target: { files: [makeJpegFile("detalhe.jpg")] } });
+    fireEvent.change(overviewInput!, { target: { files: [makeJpegFile("geral.jpg")] } });
+    expect(createObjUrl).toHaveBeenCalledTimes(2);
+    expect(screen.getByText("detalhe.jpg")).toBeInTheDocument();
+    expect(screen.getByText("geral.jpg")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /analisar fotografia/i }));
+    fireEvent.click(screen.getByRole("button", { name: /analisar fotografias/i }));
 
     await waitFor(() => {
       expect(onCreated).toHaveBeenCalledTimes(1);
@@ -93,8 +119,11 @@ describe("Upload & Analysis E2E Error Classification", () => {
     const headers = init.headers as Record<string, string>;
     expect(headers["Accept"]).toBe("application/json");
     expect(headers["X-Requested-With"]).toBe("XMLHttpRequest");
+    expect(headers["Idempotency-Key"]).toMatch(/^fl-/);
     expect(headers["Content-Type"]).toBeUndefined();
-    expect((init.body as FormData).get("image_type")).toBe("leaf");
+    const fd = init.body as FormData;
+    expect(fd.get("detail_image")).toBeInstanceOf(File);
+    expect(fd.get("overview_image")).toBeInstanceOf(File);
   });
 
   it.each([
@@ -113,7 +142,7 @@ describe("Upload & Analysis E2E Error Classification", () => {
         .fn()
         .mockResolvedValue(new Response("<html>proxy error</html>", { status: statusCode })) as unknown as typeof fetch;
 
-      await expect(uploadPlantAnalysis(makeJpegFile(), "leaf")).rejects.toSatisfy((err: unknown) => {
+      await expect(uploadPlantAnalysis(makeDualPayload())).rejects.toSatisfy((err: unknown) => {
         expect(err).toBeInstanceOf(ApiClientError);
         const apiErr = err as ApiClientError;
         expect(apiErr.status).toBe(statusCode);
@@ -125,7 +154,7 @@ describe("Upload & Analysis E2E Error Classification", () => {
     }
   );
 
-  it("retries once on HTTP 401 after refreshing session, and surfaces auth error if refresh fails", async () => {
+  it("retries once on HTTP 401 after refreshing session, keeping selected photos on auth error", async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -141,15 +170,18 @@ describe("Upload & Analysis E2E Error Classification", () => {
     URL.revokeObjectURL = vi.fn();
 
     const { container } = render(<NewAnalysisPanel onAnalysisCreated={onCreated} />);
-    const input = container.querySelector<HTMLInputElement>("#plant-photo-input")!;
-    fireEvent.change(input, { target: { files: [makeJpegFile()] } });
-    fireEvent.click(screen.getByRole("button", { name: /analisar fotografia/i }));
+    const detailInput = container.querySelector<HTMLInputElement>("#plant-detail-input")!;
+    const overviewInput = container.querySelector<HTMLInputElement>("#plant-overview-input")!;
+    fireEvent.change(detailInput, { target: { files: [makeJpegFile("detalhe.jpg")] } });
+    fireEvent.change(overviewInput, { target: { files: [makeJpegFile("geral.jpg")] } });
+    fireEvent.click(screen.getByRole("button", { name: /analisar fotografias/i }));
 
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent(/sessão expirou/i);
     });
-    // Selected image stays available after error
-    expect(screen.getByText("folha.jpg")).toBeInTheDocument();
+    // Both selected photos stay available after error
+    expect(screen.getByText("detalhe.jpg")).toBeInTheDocument();
+    expect(screen.getByText("geral.jpg")).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(String(fetchMock.mock.calls[1][0])).toMatch(/\/api\/v1\/auth\/refresh$/);
   });
@@ -160,7 +192,7 @@ describe("Upload & Analysis E2E Error Classification", () => {
       .mockRejectedValueOnce(new TypeError("Failed to fetch"))
       .mockRejectedValueOnce(new DOMException("Aborted", "AbortError")) as unknown as typeof fetch;
 
-    await expect(uploadPlantAnalysis(makeJpegFile(), "leaf")).rejects.toSatisfy((err: unknown) => {
+    await expect(uploadPlantAnalysis(makeDualPayload())).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(ApiClientError);
       const apiErr = err as ApiClientError;
       expect(apiErr.kind).toBe("network");
@@ -168,7 +200,7 @@ describe("Upload & Analysis E2E Error Classification", () => {
       return true;
     });
 
-    await expect(uploadPlantAnalysis(makeJpegFile(), "leaf")).rejects.toSatisfy((err: unknown) => {
+    await expect(uploadPlantAnalysis(makeDualPayload())).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(ApiClientError);
       const apiErr = err as ApiClientError;
       expect(apiErr.kind).toBe("timeout");
@@ -194,7 +226,7 @@ describe("Upload & Analysis E2E Error Classification", () => {
       );
     global.fetch = fetchMock as unknown as typeof fetch;
 
-    await expect(uploadPlantAnalysis(makeJpegFile(), "leaf")).rejects.toSatisfy((err: unknown) => {
+    await expect(uploadPlantAnalysis(makeDualPayload())).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(ApiClientError);
       const apiErr = err as ApiClientError;
       expect(apiErr.status).toBe(502);
@@ -212,7 +244,7 @@ describe("Upload & Analysis E2E Error Classification", () => {
       .mockResolvedValueOnce(new Response(JSON.stringify({ detail: "Revoked" }), { status: 401 }));
     global.fetch = double401Mock as unknown as typeof fetch;
 
-    await expect(uploadPlantAnalysis(makeJpegFile(), "leaf")).rejects.toSatisfy((err: unknown) => {
+    await expect(uploadPlantAnalysis(makeDualPayload())).rejects.toSatisfy((err: unknown) => {
       expect(err).toBeInstanceOf(ApiClientError);
       expect((err as ApiClientError).status).toBe(401);
       return true;
@@ -234,9 +266,11 @@ describe("Upload & Analysis E2E Error Classification", () => {
     URL.revokeObjectURL = vi.fn();
 
     const { container } = render(<NewAnalysisPanel onAnalysisCreated={vi.fn()} />);
-    const input = container.querySelector<HTMLInputElement>("#plant-photo-input")!;
+    const detailInput = container.querySelector<HTMLInputElement>("#plant-detail-input")!;
+    const overviewInput = container.querySelector<HTMLInputElement>("#plant-overview-input")!;
     const form = container.querySelector<HTMLFormElement>("form")!;
-    fireEvent.change(input, { target: { files: [makeJpegFile()] } });
+    fireEvent.change(detailInput, { target: { files: [makeJpegFile("detalhe.jpg")] } });
+    fireEvent.change(overviewInput, { target: { files: [makeJpegFile("geral.jpg")] } });
 
     fireEvent.submit(form);
     fireEvent.submit(form);
@@ -245,6 +279,26 @@ describe("Upload & Analysis E2E Error Classification", () => {
     resolveUpload(new Response(JSON.stringify({ detail: "Erro teste" }), { status: 500 }));
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent(/erro teste/i);
+    });
+  });
+
+  it("translates legacy backend 422 missing-file mismatch into retryable rollout notice without losing photos", async () => {
+    global.fetch = vi.fn().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          detail: [{ loc: ["body", "file"], msg: "Field required", type: "missing" }],
+        }),
+        { status: 422, headers: { "Content-Type": "application/json" } }
+      )
+    ) as unknown as typeof fetch;
+
+    await expect(uploadPlantAnalysis(makeDualPayload())).rejects.toSatisfy((err: unknown) => {
+      expect(err).toBeInstanceOf(ApiClientError);
+      const apiErr = err as ApiClientError;
+      expect(apiErr.status).toBe(503);
+      expect(apiErr.kind).toBe("server");
+      expect(apiErr.message).toMatch(/finalizando a atualização/i);
+      return true;
     });
   });
 });

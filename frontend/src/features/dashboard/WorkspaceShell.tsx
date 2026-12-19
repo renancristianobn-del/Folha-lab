@@ -4,19 +4,19 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
-  LayoutDashboard,
-  PlusCircle,
-  Sprout,
+  AlertCircle,
+  Clock,
+  FileCheck2,
   History,
-  UserCog,
+  LayoutDashboard,
+  Leaf,
+  Loader2,
   LogOut,
   Menu,
+  PlusCircle,
+  Sprout,
+  UserCog,
   X,
-  FileCheck2,
-  Clock,
-  Leaf,
-  AlertCircle,
-  Loader2,
 } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import { AnalysisResultView } from "@/features/analyses/AnalysisResultView";
@@ -84,6 +84,8 @@ export function WorkspaceShell({
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [isLoadingSessions, setIsLoadingSessions] = useState(false);
+  const [sessionsError, setSessionsError] = useState<string | null>(null);
 
   const loadWorkspaceData = useCallback(async (page: number) => {
     setIsLoadingData(true);
@@ -108,11 +110,26 @@ export function WorkspaceShell({
   }, [historyPage, loadWorkspaceData]);
 
   useEffect(() => {
-    if (activeTab === "perfil") {
-      void fetchActiveSessions()
-        .then(setSessions)
-        .catch(() => setSessions([]));
-    }
+    if (activeTab !== "perfil") return;
+    let active = true;
+    setIsLoadingSessions(true);
+    setSessionsError(null);
+    void fetchActiveSessions()
+      .then((rows) => {
+        if (active) setSessions(rows);
+      })
+      .catch(() => {
+        if (active) {
+          setSessions([]);
+          setSessionsError("Não foi possível consultar as sessões ativas.");
+        }
+      })
+      .finally(() => {
+        if (active) setIsLoadingSessions(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [activeTab]);
 
   async function handleSelectAnalysis(analysisId: string) {
@@ -187,7 +204,7 @@ export function WorkspaceShell({
     {
       label: "Identificações conclusivas",
       value: stats.conclusive_analyses_count,
-      helper: "Acima do limiar mínimo de confiança",
+      helper: "Validadas por reconciliação botânica",
       icon: Leaf,
       iconBg: "bg-graphite-100 text-forest-900",
     },
@@ -197,8 +214,8 @@ export function WorkspaceShell({
 
   return (
     <div className="flex min-h-screen bg-[#f4f7f5] text-graphite-900">
-      {/* Desktop Deep-Forest Sidebar (AgriSmart visual inspiration) */}
-      <aside className="hidden w-64 shrink-0 flex-col justify-between bg-forest-950 px-4 py-6 text-white lg:flex">
+      {/* Sticky full-viewport Sidebar (eliminates vertical empty dark void on tall pages) */}
+      <aside className="hidden w-64 shrink-0 flex-col justify-between bg-forest-950 px-4 py-6 text-white lg:sticky lg:top-0 lg:flex lg:h-screen lg:overflow-y-auto">
         <div>
           <Link href="/" className="flex items-center gap-3 px-2">
             <BrandMark className="h-9 w-9 shrink-0" />
@@ -210,7 +227,7 @@ export function WorkspaceShell({
             </div>
           </Link>
 
-          <nav aria-label="Menu lateral" className="mt-8 space-y-1.5">
+          <nav aria-label="Menu lateral" className="mt-7 space-y-1">
             {SIDEBAR_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
@@ -233,11 +250,12 @@ export function WorkspaceShell({
           </nav>
         </div>
 
-        <div className="space-y-4">
-          <div className="rounded-2xl border border-white/10 bg-forest-900/90 p-4 text-xs text-white/80">
+        <div className="space-y-3 pt-6">
+          <div className="rounded-xl border border-white/10 bg-forest-900/90 p-3.5 text-xs text-white/80">
             <p className="font-semibold text-leaf-500">Rigor científico</p>
             <p className="mt-1 leading-relaxed">
-              Análises fotográficas apoiam o cuidado, mas não substituem medições físicas de solo.
+              Análises fotográficas apoiam o cuidado, mas não substituem exames laboratoriais ou
+              medições físicas de solo.
             </p>
           </div>
 
@@ -254,9 +272,9 @@ export function WorkspaceShell({
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex min-w-0 flex-1 flex-col pb-20 lg:pb-0">
+      <div className="flex min-w-0 flex-1 flex-col pb-20 lg:pb-8">
         <header className="sticky top-0 z-30 border-b border-graphite-200 bg-white/95 backdrop-blur">
-          <div className="flex items-center justify-between gap-4 px-4 py-3.5 sm:px-8">
+          <div className="mx-auto flex w-full max-w-7xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6 lg:px-8">
             <div className="flex items-center gap-3">
               <button
                 type="button"
@@ -329,7 +347,7 @@ export function WorkspaceShell({
           )}
         </header>
 
-        <main className="mx-auto w-full max-w-6xl flex-1 space-y-6 px-4 py-6 sm:px-8">
+        <main className="mx-auto w-full max-w-7xl flex-1 space-y-6 px-4 py-6 sm:px-6 lg:px-8">
           {dataError && (
             <div
               role="alert"
@@ -344,47 +362,39 @@ export function WorkspaceShell({
             <>
               <section
                 aria-label="Indicadores da conta"
-                className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4"
+                className="grid gap-3.5 sm:grid-cols-2 xl:grid-cols-4"
               >
                 {kpiCards.map((card) => {
                   const Icon = card.icon;
                   return (
                     <article
                       key={card.label}
-                      className="rounded-2xl border border-graphite-200 bg-white p-5 shadow-sm"
+                      className="rounded-2xl border border-graphite-200 bg-white px-5 py-4 shadow-sm"
                     >
-                      <div className="flex items-center justify-between">
+                      <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-graphite-500">{card.label}</span>
                         <span
-                          className={`flex h-9 w-9 items-center justify-center rounded-xl ${card.iconBg}`}
+                          className={`flex h-8 w-8 items-center justify-center rounded-lg ${card.iconBg}`}
                         >
                           <Icon className="h-4 w-4" aria-hidden="true" />
                         </span>
                       </div>
-                      <p className="mt-3 text-3xl font-semibold tracking-tight text-forest-950">
+                      <p className="mt-2 text-2xl font-semibold tracking-tight text-forest-950 sm:text-3xl">
                         {isLoadingData ? "—" : card.value}
                       </p>
-                      <p className="mt-1 text-xs text-graphite-500">{card.helper}</p>
+                      <p className="mt-0.5 text-[11px] text-graphite-500">{card.helper}</p>
                     </article>
                   );
                 })}
               </section>
 
-              <div className="grid gap-6 xl:grid-cols-12">
-                <div className="space-y-6 xl:col-span-7">
+              {/* Balanced Top Row: Guided Dual-Photo Upload (8 cols) + Compact History (4 cols) */}
+              <div className="grid items-start gap-6 xl:grid-cols-12">
+                <div className="xl:col-span-8">
                   <NewAnalysisPanel onAnalysisCreated={handleAnalysisCreated} />
-                  {isLoadingDetail && (
-                    <div className="flex items-center gap-2 rounded-2xl border border-graphite-200 bg-white p-6 text-sm text-graphite-600">
-                      <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                      Carregando resultado completo da análise...
-                    </div>
-                  )}
-                  {selectedDetail && !isLoadingDetail && (
-                    <AnalysisResultView analysis={selectedDetail} />
-                  )}
                 </div>
 
-                <div className="xl:col-span-5">
+                <div className="xl:col-span-4">
                   <AnalysisHistoryPanel
                     items={historyItems}
                     total={historyTotal}
@@ -398,6 +408,17 @@ export function WorkspaceShell({
                   />
                 </div>
               </div>
+
+              {/* Full-Width Scientific Result View (zero empty right-hand void or cramped cards) */}
+              {isLoadingDetail && (
+                <div className="flex items-center gap-2 rounded-2xl border border-graphite-200 bg-white p-6 text-sm text-graphite-600">
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Carregando resultado científico completo da análise...
+                </div>
+              )}
+              {selectedDetail && !isLoadingDetail && (
+                <AnalysisResultView analysis={selectedDetail} />
+              )}
             </>
           )}
 
@@ -414,24 +435,24 @@ export function WorkspaceShell({
                 <div>
                   <h2 className="text-lg font-semibold text-forest-950">Minhas plantas</h2>
                   <p className="text-sm text-graphite-600">
-                    Espécies consolidadas a partir das suas análises reais. O catálogo individual
-                    com diário de cuidados por vaso está em evolução para a próxima fase.
+                    Espécies consolidadas a partir das suas análises reais.
                   </p>
                 </div>
                 <span className="rounded-full border border-graphite-200 bg-graphite-50 px-3 py-1 text-xs font-medium text-graphite-700">
-                  Coleção individual em evolução
+                  {uniqueSpecies.length}{" "}
+                  {uniqueSpecies.length === 1 ? "espécie catalogada" : "espécies catalogadas"}
                 </span>
               </div>
 
               {uniqueSpecies.length === 0 ? (
-                <div className="mt-8 rounded-2xl border border-dashed border-graphite-200 bg-graphite-50/70 p-8 text-center">
+                <div className="mt-6 rounded-2xl border border-dashed border-graphite-200 bg-graphite-50/70 p-8 text-center">
                   <Sprout className="mx-auto h-8 w-8 text-leaf-600" aria-hidden="true" />
                   <p className="mt-3 text-sm font-semibold text-forest-950">
                     Nenhuma espécie identificada ainda
                   </p>
                   <p className="mt-1 text-xs text-graphite-500">
-                    Quando uma fotografia tiver identificação conclusiva, a espécie aparecerá
-                    listada aqui automaticamente.
+                    Quando uma análise de duas fotografias tiver identificação conclusiva, a espécie
+                    aparecerá listada aqui automaticamente.
                   </p>
                   <button
                     type="button"
@@ -481,7 +502,7 @@ export function WorkspaceShell({
               {isLoadingDetail && (
                 <div className="flex items-center gap-2 rounded-2xl border border-graphite-200 bg-white p-6 text-sm text-graphite-600">
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  Carregando relatório...
+                  Carregando relatório completo...
                 </div>
               )}
               {selectedDetail && !isLoadingDetail && (
@@ -491,8 +512,8 @@ export function WorkspaceShell({
           )}
 
           {activeTab === "perfil" && (
-            <div className="space-y-6">
-              <section className="rounded-2xl border border-graphite-200 bg-white p-6 shadow-sm">
+            <div className="grid items-start gap-6 lg:grid-cols-12">
+              <section className="rounded-2xl border border-graphite-200 bg-white p-6 shadow-sm lg:col-span-5">
                 <p className="text-xs font-semibold uppercase tracking-[0.16em] text-leaf-600">
                   Perfil autenticado
                 </p>
@@ -503,15 +524,21 @@ export function WorkspaceShell({
                 </p>
               </section>
 
-              <section className="rounded-2xl border border-graphite-200 bg-white p-6 shadow-sm">
+              <section className="rounded-2xl border border-graphite-200 bg-white p-6 shadow-sm lg:col-span-7">
                 <h3 className="text-base font-semibold text-forest-950">Sessões ativas</h3>
                 <p className="mt-1 text-xs text-graphite-500">
                   Autenticação própria com Argon2id, cookies HttpOnly, proteção CSRF e rotação de
                   refresh token no PostgreSQL.
                 </p>
 
-                {sessions.length === 0 ? (
+                {isLoadingSessions ? (
                   <p className="mt-4 text-sm text-graphite-500">Carregando sessões ativas...</p>
+                ) : sessionsError ? (
+                  <p className="mt-4 text-sm text-red-700">{sessionsError}</p>
+                ) : sessions.length === 0 ? (
+                  <p className="mt-4 text-sm text-graphite-500">
+                    Nenhuma sessão adicional listada neste momento.
+                  </p>
                 ) : (
                   <ul className="mt-4 divide-y divide-graphite-200">
                     {sessions.map((item) => (
@@ -543,7 +570,7 @@ export function WorkspaceShell({
         </main>
       </div>
 
-      {/* Responsive Mobile Bottom Navigation Bar (AgriSmart mobile inspiration) */}
+      {/* Responsive Mobile Bottom Navigation Bar */}
       <nav
         aria-label="Navegação inferior mobile"
         className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-graphite-200 bg-white py-2 lg:hidden"

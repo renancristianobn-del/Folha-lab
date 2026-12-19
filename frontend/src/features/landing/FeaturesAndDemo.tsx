@@ -15,19 +15,19 @@ const FEATURES = [
     title: "Identificação de espécies",
     status: "Disponível",
     description:
-      "Pipeline conectado à API Pl@ntNet com normalização taxonômica via GBIF e controle de limiar de confiança.",
+      "Envio de duas fotografias (detalhamento + visão geral) ao Pl@ntNet com validação taxonômica GBIF, sinônimos e reconciliação com hipótese opcional.",
   },
   {
     icon: Leaf,
-    title: "Análise visual das folhas",
-    status: "Triagem ativa · IA em evolução",
+    title: "Análise visual multimodal",
+    status: "Disponível",
     description:
-      "Triagem visual estruturada separando observações, hipóteses e recomendações; diagnóstico multimodal com Gemini/Grok previsto para a próxima fase.",
+      "Avaliação em 4 etapas (morfologia, sintomas observados, hipóteses fitossanitárias e deficiências nutricionais específicas) com Gemini e fallback Grok.",
   },
   {
     icon: Sun,
     title: "Avaliação visual do ambiente",
-    status: "Triagem ativa",
+    status: "Disponível",
     description:
       "Registro da iluminação aparente e orientações sobre drenagem e substrato, indicando quando medições físicas são indispensáveis.",
   },
@@ -40,24 +40,24 @@ const FEATURES = [
   },
   {
     icon: Database,
-    title: "Informações botânicas",
+    title: "Referências científicas",
     status: "Disponível",
     description:
-      "Armazenamento normalizado de nome científico, nome popular, família, gênero e referência taxonômica GBIF.",
+      "Consulta condicionada à espécie em GBIF, PubMed, EPPO e catálogo institucional (Embrapa/Kew POWO) sem citações inventadas.",
   },
   {
     icon: ClipboardCheck,
     title: "Recomendações de cultivo",
-    status: "Em evolução",
+    status: "Disponível",
     description:
-      "Passos práticos e seguros de inspeção física e cuidados adaptados às limitações reais da análise fotográfica.",
+      "Passos práticos e seguros de inspeção física e confirmação laboratorial respeitando os limites reais da fotografia.",
   },
 ];
 
 export function FeaturesAndDemo() {
   return (
     <>
-      <section id="funcionalidades" className="mx-auto max-w-6xl px-6 py-20">
+      <section id="funcionalidades" className="mx-auto max-w-6xl px-6 py-14 lg:py-16">
         <div className="max-w-2xl space-y-3">
           <p className="text-xs font-semibold uppercase tracking-[0.18em] text-leaf-600">
             Funcionalidades
@@ -107,7 +107,7 @@ export function FeaturesAndDemo() {
       </section>
 
       <section className="border-y border-graphite-200/80 bg-[#f2f6f3]">
-        <div className="mx-auto max-w-6xl px-6 py-20">
+        <div className="mx-auto max-w-6xl px-6 py-14 lg:py-16">
           <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
             <div className="max-w-2xl space-y-2">
               <p className="text-xs font-semibold uppercase tracking-[0.18em] text-leaf-600">

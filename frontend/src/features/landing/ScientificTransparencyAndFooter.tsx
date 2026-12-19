@@ -24,7 +24,7 @@ const SCIENTIFIC_PRINCIPLES = [
 export function ScientificTransparencyAndFooter() {
   return (
     <>
-      <section className="mx-auto max-w-6xl px-6 py-20">
+      <section className="mx-auto max-w-6xl px-6 py-14 lg:py-16">
         <div className="rounded-3xl border border-graphite-200 bg-white p-8 sm:p-10">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="space-y-1.5">
@@ -52,7 +52,7 @@ export function ScientificTransparencyAndFooter() {
         </div>
       </section>
 
-      <section className="mx-auto max-w-6xl px-6 pb-20">
+      <section className="mx-auto max-w-6xl px-6 pb-14 lg:pb-16">
         <div className="rounded-3xl bg-forest-900 px-8 py-14 text-center text-white sm:px-14">
           <h2 className="text-3xl font-semibold tracking-tight sm:text-4xl">
             Comece a descobrir mais sobre suas plantas.

@@ -42,6 +42,12 @@ beforeEach(() => {
   URL.revokeObjectURL = vi.fn();
 });
 
+function makeValidFile(name: string): File {
+  return new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], name, {
+    type: "image/jpeg",
+  });
+}
+
 describe("WorkspaceShell", () => {
   it("displays personalized greeting, real zero counters, and empty history state", async () => {
     fetchDashboardStatsMock.mockResolvedValueOnce({
@@ -81,32 +87,33 @@ describe("WorkspaceShell", () => {
   });
 });
 
-describe("NewAnalysisPanel", () => {
+describe("NewAnalysisPanel (Dual-Photo Phase 7 Flow)", () => {
   it("rejects unsupported file formats client-side before calling the API", () => {
     render(<NewAnalysisPanel onAnalysisCreated={vi.fn()} />);
 
-    const input = document.getElementById("plant-photo-input") as HTMLInputElement;
+    const detailInput = document.getElementById("plant-detail-input") as HTMLInputElement;
     const badFile = new File(["texto"], "nota.txt", { type: "text/plain" });
-    fireEvent.change(input, { target: { files: [badFile] } });
+    fireEvent.change(detailInput, { target: { files: [badFile] } });
 
     expect(screen.getByRole("alert")).toHaveTextContent(/formato não suportado/i);
     expect(uploadPlantAnalysisMock).not.toHaveBeenCalled();
   });
 
-  it("uploads a valid image to the API and invokes onAnalysisCreated", async () => {
+  it("requires both Fotografia A and Fotografia B, supports optional species hypothesis, and calls onAnalysisCreated", async () => {
     const onCreated = vi.fn();
     uploadPlantAnalysisMock.mockResolvedValueOnce({
       id: "a1",
       user_id: "u1",
       status: "completed",
       botanical_species_id: "sp1",
-      scientific_name: "Monstera deliciosa",
-      common_name: "Costela-de-adão",
-      family: "Araceae",
-      genus: "Monstera",
+      scientific_name: "Lactuca sativa",
+      common_name: "Alface americana",
+      family: "Asteraceae",
+      genus: "Lactuca",
       confidence_score: 0.88,
       thumbnail_url: "/api/v1/analyses/a1/images/img1",
-      gbif_taxon_key: 2868241,
+      image_count: 2,
+      gbif_taxon_key: 3140497,
       taxonomic_rank: "species",
       identification_provider: "consolidated",
       identification_notice: "Identificação provável.",
@@ -114,78 +121,122 @@ describe("NewAnalysisPanel", () => {
       alternatives: [],
       health_diagnostic: null,
       environmental_assessment: null,
-      created_at: "2026-12-17T12:00:00Z",
-      updated_at: "2026-12-17T12:00:00Z",
+      created_at: "2026-12-19T12:00:00Z",
+      updated_at: "2026-12-19T12:00:00Z",
     });
 
     render(<NewAnalysisPanel onAnalysisCreated={onCreated} />);
 
-    const input = document.getElementById("plant-photo-input") as HTMLInputElement;
-    const validFile = new File([new Uint8Array([0xff, 0xd8, 0xff])], "folha.jpg", {
-      type: "image/jpeg",
+    const detailInput = document.getElementById("plant-detail-input") as HTMLInputElement;
+    const overviewInput = document.getElementById("plant-overview-input") as HTMLInputElement;
+    const submitBtn = screen.getByRole("button", { name: /analisar fotografias/i });
+
+    // Submit disabled until both photos are attached
+    expect(submitBtn).toBeDisabled();
+    fireEvent.change(detailInput, { target: { files: [makeValidFile("detalhe.jpg")] } });
+    expect(submitBtn).toBeDisabled();
+
+    fireEvent.change(overviewInput, { target: { files: [makeValidFile("geral.jpg")] } });
+    expect(submitBtn).not.toBeDisabled();
+
+    // Expand optional "Você sabe qual é a planta?" hypothesis panel
+    fireEvent.click(screen.getByRole("button", { name: /você sabe qual é a planta/i }));
+    fireEvent.change(screen.getByLabelText(/nome popular/i), {
+      target: { value: "Alface americana" },
     });
-    fireEvent.change(input, { target: { files: [validFile] } });
-    fireEvent.click(screen.getByRole("button", { name: /analisar fotografia/i }));
+    fireEvent.change(screen.getByLabelText(/nome científico/i), {
+      target: { value: "Lactuca sativa" },
+    });
+
+    fireEvent.click(submitBtn);
 
     await waitFor(() => {
       expect(uploadPlantAnalysisMock).toHaveBeenCalledTimes(1);
       expect(onCreated).toHaveBeenCalledTimes(1);
     });
+
+    const callArg = uploadPlantAnalysisMock.mock.calls[0][0];
+    expect(callArg.detailImage.name).toBe("detalhe.jpg");
+    expect(callArg.overviewImage.name).toBe("geral.jpg");
+    expect(callArg.userDeclaredCommonName).toBe("Alface americana");
+    expect(callArg.userDeclaredScientificName).toBe("Lactuca sativa");
+    expect(callArg.idempotencyKey).toMatch(/^fl-/);
   });
 
-  it("displays loading feedback while multimodal analysis is in flight", async () => {
-    uploadPlantAnalysisMock.mockImplementationOnce(
-      () => new Promise(() => {}) // stays pending to verify loading UI
-    );
+  it("displays 4-step loading progress while dual-photo multimodal analysis is in flight", async () => {
+    uploadPlantAnalysisMock.mockImplementationOnce(() => new Promise(() => {}));
 
     render(<NewAnalysisPanel onAnalysisCreated={vi.fn()} />);
 
-    const input = document.getElementById("plant-photo-input") as HTMLInputElement;
-    const validFile = new File([new Uint8Array([0xff, 0xd8, 0xff])], "folha.jpg", {
-      type: "image/jpeg",
-    });
-    fireEvent.change(input, { target: { files: [validFile] } });
-    fireEvent.click(screen.getByRole("button", { name: /analisar fotografia/i }));
+    const detailInput = document.getElementById("plant-detail-input") as HTMLInputElement;
+    const overviewInput = document.getElementById("plant-overview-input") as HTMLInputElement;
+    fireEvent.change(detailInput, { target: { files: [makeValidFile("detalhe.jpg")] } });
+    fireEvent.change(overviewInput, { target: { files: [makeValidFile("geral.jpg")] } });
+    fireEvent.click(screen.getByRole("button", { name: /analisar fotografias/i }));
 
     expect(
-      await screen.findByText(/analisando imagem e saúde visual/i)
+      await screen.findByText(/processando par fotográfico/i)
     ).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(/análise visual multimodal/i);
+    expect(screen.getByRole("status")).toHaveTextContent(/etapa 1 de 4/i);
   });
 });
 
-describe("AnalysisResultView (Multimodal, Fallback, and Inconclusive States)", () => {
-  it("renders Grok fallback notice, provider badge, environment, and unverifiable factors", () => {
+describe("AnalysisResultView (11-Section Scientific Report, Divergence, Fallback & Inconclusive)", () => {
+  it("renders divergence alert, reconciliation evidence, morphology, nutritional hypotheses, Grok fallback, and references", () => {
     render(
       <AnalysisResultView
         analysis={{
           id: "a2",
           user_id: "u1",
-          status: "completed",
+          status: "inconclusive",
           botanical_species_id: "sp1",
-          scientific_name: "Monstera deliciosa",
-          common_name: "Costela-de-adão",
-          family: "Araceae",
-          genus: "Monstera",
-          confidence_score: 0.86,
+          scientific_name: "Lepidium sativum",
+          common_name: "Mastruço",
+          family: "Brassicaceae",
+          genus: "Lepidium",
+          confidence_score: 0.7358,
           thumbnail_url: null,
-          gbif_taxon_key: 2868241,
+          image_count: 2,
+          taxonomic_divergence_detected: true,
+          user_declared_plant: {
+            common_name: "Alface americana",
+            scientific_name: "Lactuca sativa",
+            cultivar: null,
+          },
+          gbif_taxon_key: 5376565,
           taxonomic_rank: "species",
           identification_provider: "consolidated",
-          identification_notice: "Identificação provável.",
+          identification_notice: "Divergência detectada entre hipótese do usuário e correspondência visual.",
           diagnosis_provider: "grok",
           diagnosis_model: "grok-4.7",
           diagnosis_used_fallback: true,
           diagnosis_notice:
             "Diagnóstico multimodal concluído via provedor alternativo (Grok/xAI).",
+          reconciliation: {
+            status: "inconclusive",
+            confidence_tier: "inconclusive",
+            raw_provider_score: 0.7358,
+            top_margin: 0.6981,
+            divergence_detected: true,
+            user_alignment: "divergent",
+            user_declared_resolved_scientific_name: "Lactuca sativa",
+            user_declared_resolved_family: "Asteraceae",
+            favorable_evidence: ["Pl@ntNet retornou correspondência visual para Lepidium sativum."],
+            contrary_evidence: [
+              "Família informada pelo usuário (Asteraceae) diverge da família visual (Brassicaceae).",
+            ],
+            limitations: ["Plântulas jovens possuem baixa diferenciação foliar à distância."],
+            requires_new_photos: true,
+            summary_notice: "Divergência detectada.",
+          },
           images: [],
           alternatives: [
             {
-              scientific_name: "Monstera adansonii",
-              common_name: "Costela-de-eva",
-              family: "Araceae",
-              genus: "Monstera",
-              confidence_score: 0.08,
+              scientific_name: "Eruca vesicaria",
+              common_name: "Rúcula",
+              family: "Brassicaceae",
+              genus: "Eruca",
+              confidence_score: 0.04,
             },
           ],
           health_diagnostic: {
@@ -196,19 +247,47 @@ describe("AnalysisResultView (Multimodal, Fallback, and Inconclusive States)", (
                 category: "clorose",
                 label: "Possível variação luminosa não confirmada",
                 certainty: "hipotese_visual_nao_confirmada",
+                qualitative_confidence: "medium",
+                supporting_symptoms: ["Clorose discreta em folhas basais."],
+                non_matching_symptoms: ["Sem necrose extensa."],
+                confirmation_method: "Monitorar exposição solar por 7 dias.",
+                reference_ids: ["CURATED-LACTUCA-01"],
               },
             ],
             water_stress_indicators: {
               assessment: "mild_visual_variation_unconfirmed",
               visual_note: "Confirme a umidade fisicamente no substrato.",
             },
-            recommendations: ["Observar verso das folhas."],
+            recommendations: ["Observar verso das folhas e checar drenagem."],
             confidence_level: "medium",
+            morphological_profile: {
+              leaf_shape: "Folhas obovadas em roseta jovem",
+              coloration: "Verde-claro uniforme",
+              venation: "Nervura central evidente",
+            },
+            nutritional_hypotheses: [
+              {
+                nutrient: "Cálcio (Ca)",
+                leaf_age_affected: "Folhas novas / ápices",
+                symptom_pattern: "Queima marginal (tipburn) não observada neste estádio.",
+                status: "requires_lab_confirmation",
+                qualitative_confidence: "low",
+                confirmation_method: "Análise química de solo e tecido foliar.",
+                reference_ids: ["CURATED-LACTUCA-02"],
+              },
+            ],
+            alternative_hypotheses: [
+              {
+                cause: "Estágio juvenil de plântula",
+                rationale: "Folhas cotiledonares ou primárias dificultam separação visual.",
+                qualitative_confidence: "high",
+              },
+            ],
           },
           environmental_assessment: {
             apparent_soil_characteristics: {
               surface_texture: "substrato orgânico escuro aparente",
-              growth_space_note: "Vaso proporcional à folhagem.",
+              growth_space_note: "Jardineira com múltiplas mudas.",
               unverifiable_factors: ["pH do solo", "umidade real do substrato"],
             },
             lighting_assessment: "Luz indireta moderada",
@@ -216,17 +295,35 @@ describe("AnalysisResultView (Multimodal, Fallback, and Inconclusive States)", (
             cultivation_recommendations: ["Garantir drenagem livre."],
             limitations: "Fotografias não medem pH nem nutrientes.",
           },
-          created_at: "2026-12-18T12:00:00Z",
-          updated_at: "2026-12-18T12:00:00Z",
+          scientific_references: [
+            {
+              ref_id: "CURATED-LACTUCA-01",
+              source_name: "Embrapa Hortaliças",
+              source_tier: "institutional_curated",
+              topic: "Cultivo de alface",
+              title: "Sistemas de Produção — Alface (Lactuca sativa)",
+              url: "https://www.embrapa.br/hortalicas/alface",
+              retrieved_at: "2026-12-19",
+              summary: "Guia técnico institucional sobre fisiologia e manejo de alface.",
+            },
+          ],
+          created_at: "2026-12-19T12:00:00Z",
+          updated_at: "2026-12-19T12:00:00Z",
         }}
       />
     );
 
+    expect(screen.getByRole("alert")).toHaveTextContent(/divergência taxonômica detectada/i);
     expect(screen.getByText(/ia multimodal · grok \(xai\)/i)).toBeInTheDocument();
     expect(screen.getByText(/provedor alternativo \(grok\/xai\)/i)).toBeInTheDocument();
-    expect(screen.getByText(/ambiente de cultivo aparente/i)).toBeInTheDocument();
-    expect(screen.getByText(/não verificável pela fotografia/i)).toBeInTheDocument();
+    expect(screen.getByText(/3\. características morfológicas observadas/i)).toBeInTheDocument();
+    expect(screen.getByText(/folhas obovadas em roseta jovem/i)).toBeInTheDocument();
+    expect(screen.getByText(/6\. possíveis deficiências nutricionais/i)).toBeInTheDocument();
+    expect(screen.getByText(/cálcio \(ca\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/10\. limitações da análise/i)).toBeInTheDocument();
     expect(screen.getByText(/pH do solo/i)).toBeInTheDocument();
+    expect(screen.getByText(/11\. referências científicas consultadas/i)).toBeInTheDocument();
+    expect(screen.getByText(/embrapa hortaliças/i)).toBeInTheDocument();
   });
 
   it("renders inconclusive identification honestly without fabricating species", () => {
@@ -265,8 +362,8 @@ describe("AnalysisResultView (Multimodal, Fallback, and Inconclusive States)", (
             confidence_level: "low",
           },
           environmental_assessment: null,
-          created_at: "2026-12-18T12:00:00Z",
-          updated_at: "2026-12-18T12:00:00Z",
+          created_at: "2026-12-19T12:00:00Z",
+          updated_at: "2026-12-19T12:00:00Z",
         }}
       />
     );
@@ -274,7 +371,7 @@ describe("AnalysisResultView (Multimodal, Fallback, and Inconclusive States)", (
     expect(
       screen.getByRole("heading", { name: /identificação não conclusiva/i })
     ).toBeInTheDocument();
-    expect(screen.getByText(/sem confirmação de espécie/i)).toBeInTheDocument();
+    expect(screen.getByText(/^não conclusiva$/i)).toBeInTheDocument();
     expect(screen.getByText(/ia multimodal · gemini/i)).toBeInTheDocument();
   });
 });

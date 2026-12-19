@@ -48,7 +48,7 @@ const STEPS = [
 export function OverviewAndSteps() {
   return (
     <>
-      <section id="sobre" className="mx-auto max-w-6xl px-6 py-20">
+      <section id="sobre" className="mx-auto max-w-6xl px-6 py-14 lg:py-16">
         <div className="max-w-2xl space-y-3">
           <p className="text-xs font-semibold uppercase tracking-[0.18em] text-leaf-600">
             Sobre o FolhaLab
@@ -85,7 +85,7 @@ export function OverviewAndSteps() {
       </section>
 
       <section id="como-funciona" className="border-y border-graphite-200/80 bg-white">
-        <div className="mx-auto max-w-6xl px-6 py-20">
+        <div className="mx-auto max-w-6xl px-6 py-14 lg:py-16">
           <div className="max-w-2xl space-y-3">
             <p className="text-xs font-semibold uppercase tracking-[0.18em] text-leaf-600">
               Como funciona

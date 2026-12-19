@@ -1,8 +1,8 @@
 import { getApiBaseUrl } from "@/lib/env";
 import { ApiClientError, classifyHttpStatus, refreshAuthSession } from "@/services/auth";
 import type {
-  AnalysisImageType,
   DashboardStats,
+  DualPhotoUploadPayload,
   PlantAnalysisDetail,
   PlantAnalysisListResponse,
 } from "@/types/analysis";
@@ -26,15 +26,15 @@ function runSingleFlightRefresh(): Promise<void> {
 function fallbackMessageForStatus(status: number): string {
   switch (status) {
     case 400:
-      return "Requisição inválida ao enviar a fotografia. Verifique o arquivo selecionado.";
+      return "Requisição inválida ao enviar as fotografias. Verifique os arquivos selecionados.";
     case 401:
       return "Sua sessão expirou ou não está autenticada. Faça login novamente para continuar.";
     case 403:
       return "Validação de segurança ou permissão recusada pelo servidor (HTTP 403). Recarregue a página e tente novamente.";
     case 413:
-      return "A imagem excede o limite máximo de 10 MB permitido pelo servidor.";
+      return "Uma das imagens excede o limite máximo de 10 MB permitido pelo servidor.";
     case 422:
-      return "A fotografia enviada não passou na validação de formato ou integridade.";
+      return "As fotografias enviadas não passaram na validação de formato, integridade ou qualidade mínima.";
     case 429:
       return "Muitas requisições em sequência. Aguarde alguns instantes e tente novamente.";
     case 502:
@@ -48,21 +48,48 @@ function fallbackMessageForStatus(status: number): string {
   }
 }
 
-async function parseApiError(response: Response): Promise<string> {
+interface FastApiValidationItem {
+  loc?: Array<string | number>;
+  msg?: string;
+  type?: string;
+}
+
+async function parseApiError(response: Response): Promise<{
+  message: string;
+  overrideStatus?: number;
+}> {
   try {
     const body = (await response.json()) as {
-      detail?: string | Array<{ msg?: string }>;
+      detail?: string | FastApiValidationItem[];
     };
     if (typeof body.detail === "string" && body.detail.trim()) {
-      return body.detail;
+      return { message: body.detail };
     }
-    if (Array.isArray(body.detail) && body.detail[0]?.msg) {
-      return body.detail[0].msg.replace(/^Value error,\s*/i, "");
+    if (Array.isArray(body.detail) && body.detail.length > 0) {
+      // Detect temporary version skew if frontend deployed before backend finished rollout
+      const isLegacySinglePhotoMismatch =
+        response.status === 422 &&
+        body.detail.some(
+          (item) =>
+            item.type === "missing" &&
+            Array.isArray(item.loc) &&
+            item.loc.includes("file")
+        );
+      if (isLegacySinglePhotoMismatch) {
+        return {
+          message:
+            "A API do FolhaLab está finalizando a atualização para o novo fluxo de duas fotografias. Aguarde cerca de 1 minuto e tente novamente — suas imagens permanecem selecionadas.",
+          overrideStatus: 503,
+        };
+      }
+      if (body.detail[0]?.msg) {
+        return { message: body.detail[0].msg.replace(/^Value error,\s*/i, "") };
+      }
     }
   } catch {
     // Non-JSON error payload (e.g. reverse proxy 502/503 HTML page)
   }
-  return fallbackMessageForStatus(response.status);
+  return { message: fallbackMessageForStatus(response.status) };
 }
 
 interface AnalysesFetchOptions {
@@ -95,7 +122,7 @@ async function analysesFetch<T>(
   } catch (err) {
     if (err instanceof DOMException && err.name === "AbortError") {
       throw new ApiClientError(
-        "O processamento da imagem excedeu o tempo limite. O servidor pode estar inicializando ou sobrecarregado; tente novamente em instantes.",
+        "O processamento das fotografias excedeu o tempo limite. O servidor pode estar inicializando ou sobrecarregado; tente novamente em instantes.",
         0,
         "timeout"
       );
@@ -114,7 +141,7 @@ async function analysesFetch<T>(
       await runSingleFlightRefresh();
     } catch {
       throw new ApiClientError(
-        "Sua sessão expirou ou não está autenticada. Faça login novamente para enviar a fotografia.",
+        "Sua sessão expirou ou não está autenticada. Faça login novamente para enviar as fotografias.",
         401,
         "auth"
       );
@@ -127,8 +154,9 @@ async function analysesFetch<T>(
   }
 
   if (!response.ok) {
-    const message = await parseApiError(response);
-    throw new ApiClientError(message, response.status, classifyHttpStatus(response.status));
+    const parsed = await parseApiError(response);
+    const effectiveStatus = parsed.overrideStatus ?? response.status;
+    throw new ApiClientError(parsed.message, effectiveStatus, classifyHttpStatus(effectiveStatus));
   }
 
   try {
@@ -158,18 +186,33 @@ export function fetchAnalysisDetail(analysisId: string): Promise<PlantAnalysisDe
 }
 
 export function uploadPlantAnalysis(
-  file: File,
-  imageType: AnalysisImageType
+  payload: DualPhotoUploadPayload
 ): Promise<PlantAnalysisDetail> {
   const formData = new FormData();
-  formData.append("file", file);
-  formData.append("image_type", imageType);
+  formData.append("detail_image", payload.detailImage);
+  formData.append("overview_image", payload.overviewImage);
+
+  if (payload.userDeclaredCommonName?.trim()) {
+    formData.append("user_declared_common_name", payload.userDeclaredCommonName.trim());
+  }
+  if (payload.userDeclaredScientificName?.trim()) {
+    formData.append("user_declared_scientific_name", payload.userDeclaredScientificName.trim());
+  }
+  if (payload.userDeclaredCultivar?.trim()) {
+    formData.append("user_declared_cultivar", payload.userDeclaredCultivar.trim());
+  }
+
+  const headers: Record<string, string> = {};
+  if (payload.idempotencyKey?.trim()) {
+    headers["Idempotency-Key"] = payload.idempotencyKey.trim();
+  }
 
   return analysesFetch<PlantAnalysisDetail>(
     "/analyses/upload",
     {
       method: "POST",
       body: formData,
+      headers,
     },
     { timeoutMs: UPLOAD_ANALYSIS_TIMEOUT_MS }
   );

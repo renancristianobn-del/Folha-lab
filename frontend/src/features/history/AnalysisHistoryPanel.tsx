@@ -137,7 +137,13 @@ export function AnalysisHistoryPanel({
                           "Sem espécie consolidada"
                         )}{" "}
                         · {new Date(item.created_at).toLocaleDateString("pt-BR")}
+                        {item.image_count && item.image_count >= 2 ? ` · ${item.image_count} fotos` : ""}
                       </p>
+                      {item.taxonomic_divergence_detected && (
+                        <span className="mt-1 inline-block rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-900">
+                          Divergência taxonômica
+                        </span>
+                      )}
                     </div>
 
                     <span

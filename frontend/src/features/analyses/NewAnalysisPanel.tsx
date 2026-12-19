@@ -2,140 +2,224 @@
 
 import { useEffect, useRef, useState, type ChangeEvent, type DragEvent, type FormEvent } from "react";
 import {
+  AlertTriangle,
+  Camera,
+  CheckCircle2,
+  Focus,
+  HelpCircle,
+  Loader2,
+  Maximize2,
+  Sun,
   UploadCloud,
   X,
-  Camera,
-  Sun,
-  Focus,
-  Maximize2,
-  Loader2,
-  AlertTriangle,
 } from "lucide-react";
 import { ApiClientError } from "@/services/auth";
 import { uploadPlantAnalysis } from "@/services/analyses";
-import type { AnalysisImageType, PlantAnalysisDetail } from "@/types/analysis";
+import type { PlantAnalysisDetail } from "@/types/analysis";
 
 const ALLOWED_CLIENT_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const ALLOWED_CLIENT_EXTENSIONS = /\.(jpe?g|png|webp)$/i;
 const MAX_CLIENT_SIZE_BYTES = 10 * 1024 * 1024;
+const RECOMMENDED_MIN_PX = 600;
 
-const IMAGE_TYPE_OPTIONS: Array<{ value: AnalysisImageType; label: string }> = [
-  { value: "leaf", label: "Folha em detalhe" },
-  { value: "whole_plant", label: "Planta inteira" },
-  { value: "flower", label: "Flor" },
-  { value: "fruit", label: "Fruto" },
-  { value: "stem", label: "Caule / ramo" },
-  { value: "soil", label: "Solo / substrato" },
-  { value: "environment", label: "Ambiente de cultivo" },
+interface PhotoSlotState {
+  file: File | null;
+  previewUrl: string | null;
+  dimensions: { width: number; height: number } | null;
+  qualityWarning: string | null;
+  error: string | null;
+  isDragging: boolean;
+}
+
+const EMPTY_SLOT: PhotoSlotState = {
+  file: null,
+  previewUrl: null,
+  dimensions: null,
+  qualityWarning: null,
+  error: null,
+  isDragging: false,
+};
+
+const ANALYSIS_PROGRESS_STEPS = [
+  "Validando integridade, qualidade e removendo EXIF",
+  "Armazenando fotografias de forma privada no ImageKit",
+  "Identificação Pl@ntNet multi-imagem + validação GBIF",
+  "Reconciliação taxonômica, referências científicas e IA multimodal",
 ];
 
-const PHOTO_TIPS = [
-  { icon: Focus, text: "Folhas em foco e sem tremido" },
-  { icon: Sun, text: "Boa iluminação natural difusa" },
-  { icon: Camera, text: "Imagem sem obstruções na frente da planta" },
-  { icon: Maximize2, text: "Fotografia da planta inteira quando possível" },
-];
+function generateIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `fl-${crypto.randomUUID()}`;
+  }
+  return `fl-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function probeImageDimensions(
+  objectUrl: string
+): Promise<{ width: number; height: number } | null> {
+  if (typeof window === "undefined" || typeof window.Image === "undefined") {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve) => {
+    const img = new window.Image();
+    img.onload = () => resolve({ width: img.naturalWidth, height: img.naturalHeight });
+    img.onerror = () => resolve(null);
+    img.src = objectUrl;
+  });
+}
 
 interface NewAnalysisPanelProps {
   onAnalysisCreated: (detail: PlantAnalysisDetail) => void;
 }
 
 export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const detailInputRef = useRef<HTMLInputElement | null>(null);
+  const overviewInputRef = useRef<HTMLInputElement | null>(null);
   const isSubmittingRef = useRef(false);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [imageType, setImageType] = useState<AnalysisImageType>("leaf");
-  const [isDragging, setIsDragging] = useState(false);
-  const [validationError, setValidationError] = useState<string | null>(null);
-  const [uploadError, setUploadError] = useState<string | null>(null);
+
+  const [detailSlot, setDetailSlot] = useState<PhotoSlotState>(EMPTY_SLOT);
+  const [overviewSlot, setOverviewSlot] = useState<PhotoSlotState>(EMPTY_SLOT);
+  const [showSpeciesHint, setShowSpeciesHint] = useState(false);
+  const [declaredCommonName, setDeclaredCommonName] = useState("");
+  const [declaredScientificName, setDeclaredScientificName] = useState("");
+  const [declaredCultivar, setDeclaredCultivar] = useState("");
+
+  const [formError, setFormError] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [progressStep, setProgressStep] = useState(0);
+  const [idempotencyKey, setIdempotencyKey] = useState<string>(() => generateIdempotencyKey());
 
   useEffect(() => {
     return () => {
-      if (previewUrl) {
-        URL.revokeObjectURL(previewUrl);
-      }
+      if (detailSlot.previewUrl) URL.revokeObjectURL(detailSlot.previewUrl);
     };
-  }, [previewUrl]);
+  }, [detailSlot.previewUrl]);
 
-  function applyFile(file: File | null) {
-    setValidationError(null);
-    setUploadError(null);
+  useEffect(() => {
+    return () => {
+      if (overviewSlot.previewUrl) URL.revokeObjectURL(overviewSlot.previewUrl);
+    };
+  }, [overviewSlot.previewUrl]);
 
-    if (!file) return;
+  useEffect(() => {
+    if (!isUploading) {
+      setProgressStep(0);
+      return;
+    }
+    const timer = setInterval(() => {
+      setProgressStep((prev) => (prev < ANALYSIS_PROGRESS_STEPS.length - 1 ? prev + 1 : prev));
+    }, 2600);
+    return () => clearInterval(timer);
+  }, [isUploading]);
 
+  function validateFile(file: File): string | null {
     const hasAllowedType = file.type
       ? ALLOWED_CLIENT_TYPES.has(file.type)
       : ALLOWED_CLIENT_EXTENSIONS.test(file.name);
-
     if (!hasAllowedType) {
-      setValidationError("Formato não suportado. Selecione uma imagem JPEG, PNG ou WebP.");
-      return;
+      return "Formato não suportado. Utilize JPEG, PNG ou WebP.";
     }
-
     if (file.size <= 0 || file.size > MAX_CLIENT_SIZE_BYTES) {
-      setValidationError("O arquivo deve ter entre 1 byte e 10 MB.");
+      return "O arquivo deve ter entre 1 byte e 10 MB.";
+    }
+    return null;
+  }
+
+  function applySlotFile(slot: "detail" | "overview", file: File | null) {
+    setFormError(null);
+    const setter = slot === "detail" ? setDetailSlot : setOverviewSlot;
+
+    if (!file) return;
+
+    const err = validateFile(file);
+    if (err) {
+      setter((prev) => ({ ...prev, error: err, isDragging: false }));
       return;
     }
 
-    if (previewUrl) {
-      URL.revokeObjectURL(previewUrl);
-    }
+    const previewUrl = URL.createObjectURL(file);
+    setIdempotencyKey(generateIdempotencyKey());
+    setter((prev) => {
+      if (prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return {
+        file,
+        previewUrl,
+        dimensions: null,
+        qualityWarning: null,
+        error: null,
+        isDragging: false,
+      };
+    });
 
-    setSelectedFile(file);
-    setPreviewUrl(URL.createObjectURL(file));
+    void probeImageDimensions(previewUrl).then((dims) => {
+      if (!dims) return;
+      const minSide = Math.min(dims.width, dims.height);
+      const warning =
+        minSide > 0 && minSide < RECOMMENDED_MIN_PX
+          ? `Resolução baixa (${dims.width}×${dims.height} px). Recomenda-se ao menos 800 px para melhor identificação.`
+          : null;
+      setter((prev) =>
+        prev.previewUrl === previewUrl
+          ? { ...prev, dimensions: dims, qualityWarning: warning }
+          : prev
+      );
+    });
   }
 
-  function handleInputChange(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0] ?? null;
-    applyFile(file);
+  function clearSlot(slot: "detail" | "overview") {
+    const setter = slot === "detail" ? setDetailSlot : setOverviewSlot;
+    const ref = slot === "detail" ? detailInputRef : overviewInputRef;
+    setter((prev) => {
+      if (prev.previewUrl) URL.revokeObjectURL(prev.previewUrl);
+      return EMPTY_SLOT;
+    });
+    if (ref.current) ref.current.value = "";
+    setIdempotencyKey(generateIdempotencyKey());
   }
 
-  function handleDrop(event: DragEvent<HTMLDivElement>) {
-    event.preventDefault();
-    setIsDragging(false);
-    const file = event.dataTransfer.files?.[0] ?? null;
-    applyFile(file);
-  }
-
-  function handleClear() {
-    if (previewUrl) {
-      URL.revokeObjectURL(previewUrl);
-    }
-    setSelectedFile(null);
-    setPreviewUrl(null);
-    setValidationError(null);
-    setUploadError(null);
-    if (inputRef.current) {
-      inputRef.current.value = "";
-    }
+  function resetAll() {
+    clearSlot("detail");
+    clearSlot("overview");
+    setDeclaredCommonName("");
+    setDeclaredScientificName("");
+    setDeclaredCultivar("");
+    setFormError(null);
   }
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isSubmittingRef.current) {
-      return;
-    }
-    if (!selectedFile) {
-      setValidationError("Selecione uma fotografia antes de iniciar a análise.");
+    if (isSubmittingRef.current) return;
+
+    if (!detailSlot.file || !overviewSlot.file) {
+      setFormError(
+        "Envie as duas fotografias da mesma planta (Fotografia A — Detalhamento e Fotografia B — Visão geral) para iniciar a análise."
+      );
       return;
     }
 
     isSubmittingRef.current = true;
     setIsUploading(true);
-    setUploadError(null);
+    setFormError(null);
+    setProgressStep(0);
+
     try {
-      const detail = await uploadPlantAnalysis(selectedFile, imageType);
-      handleClear();
+      const detail = await uploadPlantAnalysis({
+        detailImage: detailSlot.file,
+        overviewImage: overviewSlot.file,
+        userDeclaredCommonName: declaredCommonName,
+        userDeclaredScientificName: declaredScientificName,
+        userDeclaredCultivar: declaredCultivar,
+        idempotencyKey,
+      });
+      resetAll();
       onAnalysisCreated(detail);
     } catch (err) {
       if (err instanceof ApiClientError) {
-        setUploadError(err.message);
+        setFormError(err.message);
       } else if (err instanceof Error && err.message.trim()) {
-        setUploadError(`Falha inesperada ao enviar a imagem: ${err.message}`);
+        setFormError(`Falha inesperada ao enviar as imagens: ${err.message}`);
       } else {
-        setUploadError(
+        setFormError(
           "Falha inesperada ao processar a solicitação. Recarregue a página e tente novamente."
         );
       }
@@ -145,138 +229,302 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
     }
   }
 
+  function renderUploadSlot(params: {
+    slotKey: "detail" | "overview";
+    inputId: string;
+    inputRef: React.RefObject<HTMLInputElement | null>;
+    state: PhotoSlotState;
+    badge: string;
+    title: string;
+    description: string;
+    framingHints: string[];
+  }) {
+    const { slotKey, inputId, inputRef, state, badge, title, description, framingHints } = params;
+    const setter = slotKey === "detail" ? setDetailSlot : setOverviewSlot;
+
+    const handleChange = (e: ChangeEvent<HTMLInputElement>) => {
+      applySlotFile(slotKey, e.target.files?.[0] ?? null);
+    };
+
+    const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      applySlotFile(slotKey, e.dataTransfer.files?.[0] ?? null);
+    };
+
+    return (
+      <div
+        onDragOver={(e) => {
+          e.preventDefault();
+          setter((prev) => ({ ...prev, isDragging: true }));
+        }}
+        onDragLeave={() => setter((prev) => ({ ...prev, isDragging: false }))}
+        onDrop={handleDrop}
+        className={`flex flex-col justify-between rounded-2xl border-2 border-dashed p-4 transition ${
+          state.isDragging
+            ? "border-leaf-600 bg-leaf-100/50"
+            : state.file
+              ? "border-leaf-600/50 bg-white"
+              : "border-graphite-200 bg-graphite-50/60 hover:border-leaf-500/70"
+        }`}
+      >
+        <input
+          ref={inputRef}
+          id={inputId}
+          type="file"
+          accept="image/jpeg,image/png,image/webp"
+          onChange={handleChange}
+          disabled={isUploading}
+          className="sr-only"
+        />
+
+        <div>
+          <div className="flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-forest-900/5 px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wide text-forest-900">
+              {slotKey === "detail" ? (
+                <Focus className="h-3.5 w-3.5 text-leaf-600" aria-hidden="true" />
+              ) : (
+                <Maximize2 className="h-3.5 w-3.5 text-leaf-600" aria-hidden="true" />
+              )}
+              {badge}
+            </span>
+            {state.file ? (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700">
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Pronta
+              </span>
+            ) : (
+              <span className="text-[11px] font-medium text-graphite-400">Obrigatória</span>
+            )}
+          </div>
+
+          <h3 className="mt-2 text-sm font-semibold text-forest-950">{title}</h3>
+          <p className="mt-0.5 text-xs leading-relaxed text-graphite-600">{description}</p>
+        </div>
+
+        {state.previewUrl && state.file ? (
+          <div className="mt-3 space-y-2.5">
+            <div className="relative h-40 w-full overflow-hidden rounded-xl border border-graphite-200 bg-graphite-50">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={state.previewUrl}
+                alt={`Pré-visualização — ${title}`}
+                className="h-full w-full object-cover"
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="min-w-0">
+                <p className="truncate font-medium text-forest-950">{state.file.name}</p>
+                <p className="text-[11px] text-graphite-500">
+                  {(state.file.size / (1024 * 1024)).toFixed(2)} MB
+                  {state.dimensions
+                    ? ` · ${state.dimensions.width}×${state.dimensions.height} px`
+                    : ""}
+                </p>
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => inputRef.current?.click()}
+                  disabled={isUploading}
+                  className="rounded-lg border border-graphite-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-graphite-700 transition hover:border-forest-700 hover:text-forest-900 disabled:opacity-50"
+                >
+                  Trocar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => clearSlot(slotKey)}
+                  disabled={isUploading}
+                  aria-label={`Remover ${title}`}
+                  className="inline-flex items-center rounded-lg border border-red-200 bg-red-50 p-1.5 text-red-700 transition hover:bg-red-100 disabled:opacity-50"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            {state.qualityWarning && (
+              <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>{state.qualityWarning}</span>
+              </div>
+            )}
+          </div>
+        ) : (
+          <div className="mt-3 flex flex-col items-center rounded-xl border border-graphite-200/70 bg-white/80 px-3 py-4 text-center">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-leaf-100 text-forest-800">
+              <UploadCloud className="h-4 w-4" aria-hidden="true" />
+            </span>
+            <ul className="mt-2 space-y-0.5 text-[11px] text-graphite-600">
+              {framingHints.map((hint) => (
+                <li key={hint}>• {hint}</li>
+              ))}
+            </ul>
+            <label
+              htmlFor={inputId}
+              className="mt-3 cursor-pointer rounded-full bg-forest-800 px-4 py-1.5 text-xs font-medium text-white transition hover:bg-forest-900"
+            >
+              Selecionar {badge}
+            </label>
+          </div>
+        )}
+
+        {state.error && (
+          <p role="alert" className="mt-2 text-xs font-medium text-red-700">
+            {state.error}
+          </p>
+        )}
+      </div>
+    );
+  }
+
+  const readyToSubmit = Boolean(detailSlot.file && overviewSlot.file) && !isUploading;
+
   return (
-    <div className="rounded-2xl border border-graphite-200 bg-white p-6 shadow-sm">
-      <div className="flex flex-col gap-1">
-        <h2 className="text-lg font-semibold text-forest-950">Nova análise botânica</h2>
-        <p className="text-sm text-graphite-600">
-          Envie uma fotografia para validação segura, remoção de metadados EXIF, identificação
-          botânica e triagem visual estruturada.
-        </p>
+    <div className="rounded-2xl border border-graphite-200 bg-white p-5 shadow-sm sm:p-6">
+      <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
+        <div>
+          <h2 className="text-lg font-semibold text-forest-950">Nova análise botânica guiada</h2>
+          <p className="text-xs text-graphite-600 sm:text-sm">
+            Envie duas fotografias complementares da <strong>mesma planta</strong> para reconciliação
+            taxonômica, consulta científica e análise multimodal em 4 etapas.
+          </p>
+        </div>
+        <div className="inline-flex w-fit items-center gap-1.5 rounded-full border border-graphite-200 bg-graphite-50 px-3 py-1 text-[11px] font-medium text-graphite-700">
+          <Sun className="h-3.5 w-3.5 text-leaf-600" aria-hidden="true" />
+          Luz natural · EXIF removido
+        </div>
       </div>
 
-      <form onSubmit={handleSubmit} className="mt-5 space-y-5">
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={handleDrop}
-          className={`relative rounded-2xl border-2 border-dashed p-6 transition ${
-            isDragging
-              ? "border-leaf-600 bg-leaf-100/50"
-              : "border-graphite-200 bg-graphite-50/70 hover:border-leaf-500/70"
-          }`}
-        >
-          <input
-            ref={inputRef}
-            id="plant-photo-input"
-            type="file"
-            accept="image/jpeg,image/png,image/webp"
-            onChange={handleInputChange}
-            disabled={isUploading}
-            className="sr-only"
-          />
+      <form onSubmit={handleSubmit} className="mt-4 space-y-4">
+        <div className="grid gap-4 md:grid-cols-2">
+          {renderUploadSlot({
+            slotKey: "detail",
+            inputId: "plant-detail-input",
+            inputRef: detailInputRef,
+            state: detailSlot,
+            badge: "Fotografia A",
+            title: "Detalhamento foliar e sintomas",
+            description: "Foto aproximada em foco destacando superfície, nervuras, margens e alterações.",
+            framingHints: [
+              "Folhas nítidas ocupando boa parte do quadro",
+              "Destaque manchas, clorose, bordas ou sinais de pragas",
+            ],
+          })}
 
-          {previewUrl && selectedFile ? (
-            <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-              <div className="relative h-44 w-full shrink-0 overflow-hidden rounded-xl border border-graphite-200 bg-white sm:w-52">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={previewUrl}
-                  alt="Pré-visualização da fotografia selecionada"
-                  className="h-full w-full object-cover"
+          {renderUploadSlot({
+            slotKey: "overview",
+            inputId: "plant-overview-input",
+            inputRef: overviewInputRef,
+            state: overviewSlot,
+            badge: "Fotografia B",
+            title: "Visão geral da planta e contexto",
+            description: "Foto mais aberta mostrando porte, disposição foliar, caule, vaso/solo e ambiente.",
+            framingHints: [
+              "Planta inteira e arquitetura vegetativa visíveis",
+              "Inclua substrato ou recipiente quando possível",
+            ],
+          })}
+        </div>
+
+        {/* Optional User Hypothesis ("Você sabe qual é a planta?") */}
+        <div className="rounded-xl border border-graphite-200 bg-graphite-50/70 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowSpeciesHint((prev) => !prev)}
+              aria-expanded={showSpeciesHint}
+              className="inline-flex items-center gap-2 text-left text-xs font-semibold text-forest-950 hover:text-forest-800"
+            >
+              <HelpCircle className="h-4 w-4 text-leaf-600" aria-hidden="true" />
+              <span>Você sabe qual é a planta? (opcional)</span>
+            </button>
+            <span className="text-[11px] text-graphite-500">
+              Usado apenas como hipótese contextual — nunca força o resultado visual
+            </span>
+          </div>
+
+          {showSpeciesHint && (
+            <div className="mt-3 grid gap-3 sm:grid-cols-3">
+              <div className="space-y-1">
+                <label
+                  htmlFor="declared-common-name"
+                  className="block text-[11px] font-semibold text-graphite-700"
+                >
+                  Nome popular
+                </label>
+                <input
+                  id="declared-common-name"
+                  type="text"
+                  value={declaredCommonName}
+                  onChange={(e) => setDeclaredCommonName(e.target.value)}
+                  disabled={isUploading}
+                  maxLength={160}
+                  placeholder="Ex.: Alface americana"
+                  className="w-full rounded-xl border border-graphite-200 bg-white px-3 py-2 text-xs text-graphite-900 outline-none focus:border-forest-700 focus:ring-2 focus:ring-leaf-100"
                 />
               </div>
 
-              <div className="flex flex-1 flex-col justify-between gap-3">
-                <div>
-                  <p className="truncate text-sm font-semibold text-forest-950">
-                    {selectedFile.name}
-                  </p>
-                  <p className="mt-0.5 text-xs text-graphite-500">
-                    {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB · {selectedFile.type}
-                  </p>
-                </div>
-
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    onClick={() => inputRef.current?.click()}
-                    disabled={isUploading}
-                    className="rounded-xl border border-graphite-200 bg-white px-3.5 py-2 text-xs font-medium text-graphite-700 transition hover:border-forest-700 hover:text-forest-900 disabled:opacity-50"
-                  >
-                    Trocar foto
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleClear}
-                    disabled={isUploading}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-medium text-red-700 transition hover:bg-red-100 disabled:opacity-50"
-                  >
-                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    Remover imagem
-                  </button>
-                </div>
+              <div className="space-y-1">
+                <label
+                  htmlFor="declared-scientific-name"
+                  className="block text-[11px] font-semibold text-graphite-700"
+                >
+                  Nome científico
+                </label>
+                <input
+                  id="declared-scientific-name"
+                  type="text"
+                  value={declaredScientificName}
+                  onChange={(e) => setDeclaredScientificName(e.target.value)}
+                  disabled={isUploading}
+                  maxLength={200}
+                  placeholder="Ex.: Lactuca sativa"
+                  className="w-full rounded-xl border border-graphite-200 bg-white px-3 py-2 text-xs italic text-graphite-900 outline-none focus:border-forest-700 focus:ring-2 focus:ring-leaf-100"
+                />
               </div>
-            </div>
-          ) : (
-            <div className="flex flex-col items-center justify-center py-6 text-center">
-              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-leaf-100 text-forest-800">
-                <UploadCloud className="h-6 w-6" aria-hidden="true" />
-              </span>
-              <p className="mt-3 text-sm font-medium text-forest-950">
-                Arraste e solte sua fotografia aqui
-              </p>
-              <p className="mt-1 text-xs text-graphite-500">
-                JPEG, PNG ou WebP · máximo de 10 MB · EXIF removido automaticamente
-              </p>
-              <label
-                htmlFor="plant-photo-input"
-                className="mt-4 cursor-pointer rounded-full bg-forest-800 px-5 py-2 text-xs font-medium text-white transition hover:bg-forest-900"
-              >
-                Selecionar arquivo
-              </label>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="declared-cultivar"
+                  className="block text-[11px] font-semibold text-graphite-700"
+                >
+                  Variedade ou cultivar
+                </label>
+                <input
+                  id="declared-cultivar"
+                  type="text"
+                  value={declaredCultivar}
+                  onChange={(e) => setDeclaredCultivar(e.target.value)}
+                  disabled={isUploading}
+                  maxLength={120}
+                  placeholder="Ex.: Grandes Lagos"
+                  className="w-full rounded-xl border border-graphite-200 bg-white px-3 py-2 text-xs text-graphite-900 outline-none focus:border-forest-700 focus:ring-2 focus:ring-leaf-100"
+                />
+              </div>
             </div>
           )}
         </div>
 
-        <div className="grid gap-4 sm:grid-cols-2 sm:items-end">
-          <div className="space-y-1.5">
-            <label
-              htmlFor="analysis-image-type"
-              className="block text-xs font-semibold uppercase tracking-wide text-graphite-600"
-            >
-              Tipo de registro fotográfico
-            </label>
-            <select
-              id="analysis-image-type"
-              value={imageType}
-              onChange={(e) => setImageType(e.target.value as AnalysisImageType)}
-              disabled={isUploading}
-              className="w-full rounded-xl border border-graphite-200 bg-white px-3.5 py-2.5 text-sm text-graphite-900 outline-none focus:border-forest-700 focus:ring-2 focus:ring-leaf-100"
-            >
-              {IMAGE_TYPE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2 text-xs text-graphite-500">
+            <Camera className="h-4 w-4 shrink-0 text-leaf-600" aria-hidden="true" />
+            <span>JPEG, PNG ou WebP · máx. 10 MB por foto · 2 fotos obrigatórias</span>
           </div>
 
           <button
             type="submit"
-            disabled={!selectedFile || isUploading}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-forest-800 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-forest-900 disabled:cursor-not-allowed disabled:opacity-50"
+            disabled={!readyToSubmit}
+            className="inline-flex items-center justify-center gap-2 rounded-xl bg-forest-800 px-6 py-2.5 text-sm font-medium text-white transition hover:bg-forest-900 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isUploading ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                Analisando imagem e saúde visual...
+                Processando par fotográfico...
               </>
             ) : (
-              "Analisar fotografia"
+              "Analisar fotografias"
             )}
           </button>
         </div>
@@ -285,39 +533,34 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
           <div
             role="status"
             aria-live="polite"
-            className="rounded-xl border border-leaf-500/30 bg-leaf-100/50 px-4 py-3 text-xs text-forest-900"
+            className="rounded-xl border border-leaf-500/30 bg-leaf-100/40 p-4"
           >
-            Validando fotografia, removendo EXIF, consultando taxonomia botânica e executando
-            análise visual multimodal. Isso pode levar alguns segundos.
+            <p className="text-xs font-semibold text-forest-950">
+              Etapa {progressStep + 1} de {ANALYSIS_PROGRESS_STEPS.length}:{" "}
+              {ANALYSIS_PROGRESS_STEPS[progressStep]}
+            </p>
+            <div className="mt-2.5 grid grid-cols-4 gap-1.5">
+              {ANALYSIS_PROGRESS_STEPS.map((label, idx) => (
+                <div
+                  key={label}
+                  className={`h-1.5 rounded-full transition-colors ${
+                    idx <= progressStep ? "bg-forest-800" : "bg-graphite-200"
+                  }`}
+                />
+              ))}
+            </div>
           </div>
         )}
 
-        {(validationError || uploadError) && (
+        {formError && (
           <div
             role="alert"
             className="flex items-start gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800"
           >
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{validationError ?? uploadError}</span>
+            <span>{formError}</span>
           </div>
         )}
-
-        <div className="rounded-xl border border-graphite-200/80 bg-graphite-50/70 p-4">
-          <p className="text-xs font-semibold uppercase tracking-wide text-forest-900">
-            Boas práticas para fotografias
-          </p>
-          <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
-            {PHOTO_TIPS.map((tip) => {
-              const Icon = tip.icon;
-              return (
-                <div key={tip.text} className="flex items-center gap-2 text-xs text-graphite-700">
-                  <Icon className="h-3.5 w-3.5 shrink-0 text-leaf-600" aria-hidden="true" />
-                  <span>{tip.text}</span>
-                </div>
-              );
-            })}
-          </div>
-        </div>
       </form>
     </div>
   );
