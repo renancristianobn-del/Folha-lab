@@ -56,11 +56,27 @@ const EMPTY_SLOT: PhotoSlotState = {
   isDragging: false,
 };
 
-const ANALYSIS_PROGRESS_STEPS = [
-  "Validando integridade, qualidade e removendo EXIF",
-  "Armazenando fotografias de forma privada no ImageKit",
-  "Identificação Pl@ntNet multi-imagem + validação GBIF",
-  "Reconciliação taxonômica, referências científicas e IA multimodal",
+const MULTIMODAL_PIPELINE_STAGES = [
+  {
+    code: "Etapa A",
+    label: "Caracterização morfológica",
+    detail: "Validação das duas fotos, formato foliar, nervuras, margens e porte",
+  },
+  {
+    code: "Etapa B",
+    label: "Detecção de alterações visuais",
+    detail: "Observação objetiva de manchas, clorose, necrose e danos foliares",
+  },
+  {
+    code: "Etapa C",
+    label: "Avaliação fitossanitária",
+    detail: "Cruzamento Pl@ntNet + GBIF + hipóteses compatíveis e evidências contrárias",
+  },
+  {
+    code: "Etapa D",
+    label: "Contexto nutricional e consolidação",
+    detail: "Referências científicas da espécie, limitações e relatório final",
+  },
 ];
 
 function generateIdempotencyKey(): string {
@@ -102,7 +118,7 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
 
   const [formError, setFormError] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [progressStep, setProgressStep] = useState(0);
+  const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [idempotencyKey, setIdempotencyKey] = useState<string>(() => generateIdempotencyKey());
 
   useEffect(() => {
@@ -119,12 +135,12 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
 
   useEffect(() => {
     if (!isUploading) {
-      setProgressStep(0);
+      setElapsedSeconds(0);
       return;
     }
     const timer = setInterval(() => {
-      setProgressStep((prev) => (prev < ANALYSIS_PROGRESS_STEPS.length - 1 ? prev + 1 : prev));
-    }, 2600);
+      setElapsedSeconds((prev) => prev + 1);
+    }, 1000);
     return () => clearInterval(timer);
   }, [isUploading]);
 
@@ -306,7 +322,7 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
     isSubmittingRef.current = true;
     setIsUploading(true);
     setFormError(null);
-    setProgressStep(0);
+    setElapsedSeconds(0);
 
     try {
       const detail = await uploadPlantAnalysis({
@@ -658,18 +674,39 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
             aria-live="polite"
             className="rounded-xl border border-leaf-500/30 bg-leaf-100/40 p-4"
           >
-            <p className="text-xs font-semibold text-forest-950">
-              Etapa {progressStep + 1} de {ANALYSIS_PROGRESS_STEPS.length}:{" "}
-              {ANALYSIS_PROGRESS_STEPS[progressStep]}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold text-forest-950">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-forest-800" aria-hidden="true" />
+                <span>Processando análise multimodal no servidor (4 etapas em andamento)...</span>
+              </div>
+              <span className="rounded-full bg-white/80 px-2.5 py-0.5 text-[11px] font-medium text-graphite-700">
+                Tempo decorrido: {elapsedSeconds}s
+              </span>
+            </div>
+            <p className="mt-1.5 text-[11px] text-graphite-600">
+              As etapas abaixo são consolidadas em conjunto pelo servidor e só serão marcadas como
+              concluídas quando o relatório completo retornar.{" "}
+              {elapsedSeconds >= 12
+                ? "A avaliação multimodal das duas fotografias pode levar até cerca de 60 segundos; mantenha esta página aberta."
+                : "Aguarde — não é necessário reenviar as fotografias."}
             </p>
-            <div className="mt-2.5 grid grid-cols-4 gap-1.5">
-              {ANALYSIS_PROGRESS_STEPS.map((label, idx) => (
+            <div className="mt-3 grid gap-2 sm:grid-cols-2">
+              {MULTIMODAL_PIPELINE_STAGES.map((stage) => (
                 <div
-                  key={label}
-                  className={`h-1.5 rounded-full transition-colors ${
-                    idx <= progressStep ? "bg-forest-800" : "bg-graphite-200"
-                  }`}
-                />
+                  key={stage.code}
+                  className="rounded-lg border border-leaf-500/20 bg-white/80 px-3 py-2"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-forest-950">
+                      {stage.code} · {stage.label}
+                    </span>
+                    <span className="inline-flex items-center gap-1 text-[10px] font-medium text-graphite-500">
+                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-leaf-600" />
+                      Em processamento
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-graphite-600">{stage.detail}</p>
+                </div>
               ))}
             </div>
           </div>

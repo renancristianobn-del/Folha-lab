@@ -205,3 +205,70 @@ describe("Frente B — AnalysisResultView 3 Separated Confidence Indicators & Pr
     expect(screen.getByText(/falha \(invalid_input\)/i)).toBeInTheDocument();
   });
 });
+
+describe("Phase 7.10 — Honest 4-Stage Multimodal Progress & No Duplicate Submission", () => {
+  it("shows all 4 multimodal stages as in-progress without prematurely marking completion and prevents double-submit", async () => {
+    const { NewAnalysisPanel } = await import("@/features/analyses/NewAnalysisPanel");
+    const { fireEvent, waitFor } = await import("@testing-library/react");
+
+    if (typeof URL.createObjectURL !== "function") {
+      Object.defineProperty(URL, "createObjectURL", {
+        writable: true,
+        value: vi.fn(() => "blob:mock-preview"),
+      });
+    }
+    if (typeof URL.revokeObjectURL !== "function") {
+      Object.defineProperty(URL, "revokeObjectURL", {
+        writable: true,
+        value: vi.fn(),
+      });
+    }
+
+    const pending: { resolve: ((value: Response) => void) | null } = { resolve: null };
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          pending.resolve = resolve;
+        })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<NewAnalysisPanel onAnalysisCreated={vi.fn()} />);
+
+    const detailInput = document.getElementById("plant-detail-input") as HTMLInputElement;
+    const overviewInput = document.getElementById("plant-overview-input") as HTMLInputElement;
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01]);
+    const fileA = new File([jpegBytes], "detail.jpg", { type: "image/jpeg" });
+    const fileB = new File([jpegBytes], "overview.jpg", { type: "image/jpeg" });
+
+    fireEvent.change(detailInput, { target: { files: [fileA] } });
+    fireEvent.change(overviewInput, { target: { files: [fileB] } });
+
+    const submitBtn = await waitFor(() => {
+      const btn = screen.getByRole("button", { name: /analisar fotografias/i });
+      expect(btn).not.toBeDisabled();
+      return btn;
+    });
+
+    fireEvent.click(submitBtn);
+    fireEvent.click(submitBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText(/processando análise multimodal no servidor/i)).toBeInTheDocument();
+    });
+    expect(screen.getAllByText(/em processamento/i)).toHaveLength(4);
+    expect(screen.queryByText(/etapa 1 concluída/i)).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Cleanly settle the pending promise
+    pending.resolve?.(
+      new Response(JSON.stringify({ detail: "Erro simulado" }), {
+        status: 500,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+    });
+  });
+});

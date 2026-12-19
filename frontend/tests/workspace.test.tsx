@@ -177,7 +177,9 @@ describe("NewAnalysisPanel (Dual-Photo Phase 7 Flow)", () => {
     expect(
       await screen.findByText(/processando par fotográfico/i)
     ).toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent(/etapa 1 de 4/i);
+    expect(screen.getByRole("status")).toHaveTextContent(/4 etapas em andamento/i);
+    expect(screen.getByRole("status")).toHaveTextContent(/etapa a/i);
+    expect(screen.getByRole("status")).toHaveTextContent(/etapa d/i);
   });
 });
 
