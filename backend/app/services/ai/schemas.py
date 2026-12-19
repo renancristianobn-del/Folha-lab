@@ -65,6 +65,16 @@ class AIMorphologicalProfile(BaseModel):
         default="Compatibilidade entre as fotografias não avaliada",
         max_length=260,
     )
+    morphological_species_compatibility: Literal[
+        "compatible",
+        "uncertain",
+        "contradictory",
+        "not_evaluated",
+    ] = "not_evaluated"
+    morphological_compatibility_rationale: str = Field(
+        default="Compatibilidade morfológica com a espécie candidata não avaliada.",
+        max_length=320,
+    )
 
 
 class AIHypothesisItem(BaseModel):

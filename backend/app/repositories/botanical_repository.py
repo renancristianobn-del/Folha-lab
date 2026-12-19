@@ -627,6 +627,45 @@ def insert_plant_identification(
     ).scalar_one()
 
 
+SQL_UPDATE_IDENTIFICATION_RECONCILIATION_V4 = text(
+    """
+    UPDATE plant_identifications
+    SET reconciliation_report = CAST(:reconciliation_report AS jsonb)
+    WHERE id = :identification_id
+    """
+)
+
+SQL_UPDATE_IDENTIFICATION_RECONCILIATION_V3 = text(
+    """
+    UPDATE plant_identifications
+    SET raw_response = COALESCE(raw_response, '{}'::jsonb)
+        || jsonb_build_object('_phase7_reconciliation', CAST(:reconciliation_report AS jsonb))
+    WHERE id = :identification_id
+    """
+)
+
+
+def update_plant_identification_reconciliation(
+    session: Session,
+    *,
+    identification_id: uuid.UUID,
+    reconciliation_report: dict[str, Any],
+) -> None:
+    """Update persisted reconciliation report after post-AI morphological synthesis."""
+    sql = (
+        SQL_UPDATE_IDENTIFICATION_RECONCILIATION_V4
+        if has_phase7_schema(session)
+        else SQL_UPDATE_IDENTIFICATION_RECONCILIATION_V3
+    )
+    session.execute(
+        sql,
+        {
+            "identification_id": identification_id,
+            "reconciliation_report": json.dumps(reconciliation_report),
+        },
+    )
+
+
 def upsert_health_diagnostic(
     session: Session,
     *,

@@ -38,6 +38,7 @@ from app.schemas.analysis import (
     PlantAnalysisListResponse,
     PlantAnalysisResponse,
     PlantImageSummary,
+    ProviderExecutionSummary,
     ScientificReferencePayload,
     TaxonomicReconciliationPayload,
     UserDeclaredPlantPayload,
@@ -45,7 +46,11 @@ from app.schemas.analysis import (
 from app.services.ai.orchestrator import AIOrchestrator
 from app.services.ai.schemas import AIAnalysisRequest
 from app.services.botanical.identification_service import BotanicalIdentificationService
-from app.services.botanical.reconciliation_service import UserPlantHypothesis
+from app.services.botanical.reconciliation_service import (
+    MultimodalMorphologyEvidence,
+    UserPlantHypothesis,
+    reconcile_identifications,
+)
 from app.services.diagnosis.visual_health_service import analyze_visual_health
 from app.services.image_processing.quality import assess_image_quality
 from app.services.image_processing.storage import (
@@ -169,17 +174,43 @@ def _build_diagnosis_notice(detail: analysis_repository.AnalysisDetailRecord) ->
     if detail.diagnosis_used_fallback and detail.diagnosis_provider == "grok":
         return (
             "Diagnóstico multimodal concluído via provedor alternativo (Grok/xAI) após "
-            "indisponibilidade temporária do provedor principal."
+            "falha técnica do provedor principal (Gemini)."
         )
     if detail.diagnosis_provider == "preliminary_visual":
-        if detail.diagnosis_error_category == "provider_unconfigured":
+        cat = detail.diagnosis_error_category
+        if cat == "provider_unconfigured":
             return (
-                "IA multimodal não configurada neste ambiente; exibindo triagem visual "
-                "preliminar determinística."
+                "Triagem visual preliminar limitada: chaves dos provedores de IA multimodal "
+                "não estão configuradas neste ambiente."
+            )
+        if cat == "auth_error":
+            return (
+                "Triagem visual preliminar limitada: falha de autenticação ou permissão "
+                "no provedor de IA multimodal configurado."
+            )
+        if cat == "model_unavailable":
+            return (
+                "Triagem visual preliminar limitada: modelo multimodal configurado não está "
+                "disponível na API do provedor."
+            )
+        if cat == "rate_limited":
+            return (
+                "Triagem visual preliminar limitada: limite de requisições (HTTP 429) atingido "
+                "nos provedores de IA multimodal."
+            )
+        if cat == "timeout":
+            return (
+                "Triagem visual preliminar limitada: os provedores de IA multimodal excederam "
+                "o tempo limite de resposta; a identificação botânica permanece válida."
+            )
+        if cat in ("invalid_input", "unsupported_parameter", "image_unsupported"):
+            return (
+                "Triagem visual preliminar limitada: o payload ou formato da imagem foi rejeitado "
+                f"pelo provedor multimodal ({cat})."
             )
         return (
-            "Provedores de IA multimodal temporariamente indisponíveis; exibindo triagem "
-            "visual preliminar conservadora."
+            "Triagem visual preliminar limitada: provedores de IA multimodal não concluíram "
+            "a análise completa nesta execução."
         )
     if (
         detail.health_diagnostic is not None
@@ -260,6 +291,18 @@ def _to_detail_response(
                 "A pontuação de confiança não representa certeza absoluta."
             )
 
+    providers_participated = [
+        ProviderExecutionSummary(
+            provider=str(row["provider"]),
+            model=row.get("model"),
+            operation=str(row["operation"]),
+            status=str(row["status"]),
+            latency_ms=int(row.get("latency_ms") or 0),
+            error_category=row.get("error_category"),
+        )
+        for row in detail.provider_logs
+    ]
+
     return PlantAnalysisDetailResponse(
         **summary.model_dump(),
         gbif_taxon_key=detail.gbif_taxon_key,
@@ -269,7 +312,9 @@ def _to_detail_response(
         diagnosis_provider=detail.diagnosis_provider,
         diagnosis_model=detail.diagnosis_model,
         diagnosis_used_fallback=detail.diagnosis_used_fallback,
+        diagnosis_error_category=detail.diagnosis_error_category,
         diagnosis_notice=_build_diagnosis_notice(detail),
+        providers_participated=providers_participated,
         reconciliation=reconciliation,
         images=images,
         alternatives=alternatives,
@@ -347,6 +392,16 @@ def _execute_dual_upload_pipeline(
     pipeline_start = time.perf_counter()
     max_bytes = settings.max_upload_size_bytes
     is_legacy_single = overview_raw_bytes is None
+
+    logger.info(
+        "Upload stage=received request_id=%s user_id=%s mode=%s detail_raw_bytes=%d "
+        "overview_raw_bytes=%d",
+        request_id,
+        current_user.id,
+        "legacy_single" if is_legacy_single else "dual_v2",
+        len(detail_raw_bytes),
+        len(overview_raw_bytes) if overview_raw_bytes is not None else 0,
+    )
 
     try:
         processed_detail = validate_and_normalize_image(
@@ -735,12 +790,70 @@ def _execute_dual_upload_pipeline(
                 limitations=env_screening.limitations,
             )
 
+        # Post-AI Final Reconciliation Pass: incorporate single independent multimodal AI
+        # morphological evidence (or explicit unavailability, which reduces support).
+        final_status = identification.status
+        final_species_id = identification.botanical_species_id
+        final_notice = identification.notice
+        if identification.raw_candidates and identification.identification_id is not None:
+            if ai_result.response is not None and ai_result.usage is not None:
+                mp = ai_result.response.morphological_profile
+                compat_raw = mp.morphological_species_compatibility
+                compat_mapped = (
+                    compat_raw
+                    if compat_raw in ("compatible", "uncertain", "contradictory")
+                    else "uncertain"
+                )
+                cross_text = (mp.cross_photo_compatibility or "").lower()
+                cross_ok: bool | None = None
+                if not is_legacy_single:
+                    if any(w in cross_text for w in ("incompat", "diverg", "plantas diferentes")):
+                        cross_ok = False
+                    elif any(w in cross_text for w in ("compat", "mesma planta", "consistente")):
+                        cross_ok = True
+                mm_evidence = MultimodalMorphologyEvidence(
+                    provider_used=ai_result.usage.provider,
+                    species_compatibility=compat_mapped,  # type: ignore[arg-type]
+                    cross_photo_compatible=cross_ok,
+                    rationale=mp.morphological_compatibility_rationale,
+                )
+            else:
+                mm_evidence = MultimodalMorphologyEvidence(
+                    provider_used="none",
+                    species_compatibility="unavailable",
+                    cross_photo_compatible=None,
+                    rationale="Provedores multimodais não concluíram a análise nesta execução.",
+                )
+
+            final_reconciliation = reconcile_identifications(
+                candidates=identification.raw_candidates,
+                top_gbif=identification.top_gbif,
+                user_hypothesis=user_hypothesis if user_hypothesis.is_provided else None,
+                user_gbif=identification.user_gbif,
+                detail_quality=detail_quality,
+                overview_quality=overview_quality,
+                min_confidence=settings.botanical_min_confidence,
+                high_confidence_threshold=settings.botanical_high_confidence_threshold,
+                min_margin=settings.botanical_min_margin,
+                dual_photo_provided=not is_legacy_single,
+                multimodal_evidence=mm_evidence,
+            )
+            botanical_repository.update_plant_identification_reconciliation(
+                db,
+                identification_id=identification.identification_id,
+                reconciliation_report=final_reconciliation.to_dict(),
+            )
+            final_status = final_reconciliation.status
+            if final_status == "inconclusive":
+                final_species_id = None
+            final_notice = final_reconciliation.summary_notice
+
         analysis_repository.update_analysis_result(
             db,
             analysis_id=analysis.id,
             user_id=current_user.id,
-            status=identification.status,
-            botanical_species_id=identification.botanical_species_id,
+            status=final_status,
+            botanical_species_id=final_species_id,
             confidence_score=identification.confidence_score,
             taxonomic_divergence_detected=identification.divergence_detected,
         )
@@ -794,7 +907,6 @@ def _execute_dual_upload_pipeline(
         user_id=current_user.id,
     )
     assert detail is not None
-    final_notice = identification.notice
     if is_legacy_single:
         transition_prefix = (
             "Análise processada em modo transitório de fotografia única (cliente anterior). "

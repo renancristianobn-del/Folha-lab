@@ -32,12 +32,18 @@ class UserDeclaredPlantPayload(BaseModel):
 
 
 class TaxonomicReconciliationPayload(BaseModel):
-    """Auditable reconciliation report comparing Pl@ntNet, GBIF, image quality & user hypothesis."""
+    """Auditable reconciliation separating raw score, evidence support index, and calibration."""
 
     status: str
     confidence_tier: str
     raw_provider_score: float | None = None
     top_margin: float | None = None
+    evidence_support_index: float | None = None
+    calibrated_probability: float | None = None
+    calibration_status: str = "not_empirically_validated"
+    calibration_note: str | None = None
+    missing_evidences: list[str] = Field(default_factory=list)
+    evidence_breakdown: dict[str, Any] = Field(default_factory=dict)
     divergence_detected: bool = False
     user_alignment: str = "not_provided"
     user_declared_resolved_scientific_name: str | None = None
@@ -47,6 +53,17 @@ class TaxonomicReconciliationPayload(BaseModel):
     limitations: list[str] = Field(default_factory=list)
     requires_new_photos: bool = False
     summary_notice: str = ""
+
+
+class ProviderExecutionSummary(BaseModel):
+    """Safe operational summary of an external provider invoked during an analysis."""
+
+    provider: str
+    model: str | None = None
+    operation: str
+    status: str
+    latency_ms: int
+    error_category: str | None = None
 
 
 class BotanicalAlternativeItem(BaseModel):
@@ -128,7 +145,9 @@ class PlantAnalysisDetailResponse(PlantAnalysisResponse):
     diagnosis_provider: str | None = None
     diagnosis_model: str | None = None
     diagnosis_used_fallback: bool = False
+    diagnosis_error_category: str | None = None
     diagnosis_notice: str | None = None
+    providers_participated: list[ProviderExecutionSummary] = Field(default_factory=list)
     reconciliation: TaxonomicReconciliationPayload | None = None
     images: list[PlantImageSummary] = Field(default_factory=list)
     alternatives: list[BotanicalAlternativeItem] = Field(default_factory=list)

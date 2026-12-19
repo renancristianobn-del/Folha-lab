@@ -41,6 +41,16 @@ class ProcessedImage:
     original_mime_type: str
 
 
+_HEIF_BRANDS = frozenset(
+    {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"}
+)
+
+
+def is_heic_or_heif_magic_bytes(raw_bytes: bytes) -> bool:
+    """Detect Apple/mobile ISO BMFF HEIC/HEIF container headers via magic bytes."""
+    return len(raw_bytes) >= 12 and raw_bytes[4:8] == b"ftyp" and raw_bytes[8:12] in _HEIF_BRANDS
+
+
 def detect_mime_from_magic_bytes(raw_bytes: bytes) -> str | None:
     """Inspect leading file signature bytes without trusting headers or filenames."""
     if len(raw_bytes) < 12:
@@ -73,8 +83,13 @@ def validate_and_normalize_image(
 
     detected_mime = detect_mime_from_magic_bytes(raw_bytes)
     if detected_mime is None:
+        if is_heic_or_heif_magic_bytes(raw_bytes):
+            raise ImageValidationError(
+                "Formato HEIC/HEIF não é processado diretamente pelo servidor. "
+                "Converta para JPEG, PNG ou WebP (ou ative 'Mais Compatível' na câmera do iOS)."
+            )
         raise ImageValidationError(
-            "Formato de imagem nao suportado. Envie uma fotografia valida em JPEG, PNG ou WebP."
+            "Formato de imagem não suportado. Envie uma fotografia válida em JPEG, PNG ou WebP."
         )
 
     # Guard against decompression bombs before decoding

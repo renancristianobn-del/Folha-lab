@@ -60,6 +60,10 @@ class ConsolidatedIdentification:
     reconciliation: TaxonomicReconciliationReport | None = None
     synonyms: list[str] = field(default_factory=list)
     vernacular_names: list[str] = field(default_factory=list)
+    identification_id: uuid.UUID | None = None
+    raw_candidates: list[BotanicalCandidate] = field(default_factory=list)
+    top_gbif: TaxonomicEnrichmentResult | None = None
+    user_gbif: TaxonomicEnrichmentResult | None = None
 
 
 def _serialize_candidates(candidates: list[BotanicalCandidate]) -> list[dict[str, Any]]:
@@ -239,7 +243,7 @@ class BotanicalIdentificationService:
 
         if reconciliation.status == "inconclusive":
             all_candidates_payload = _serialize_candidates(provider_result.candidates[:5])
-            botanical_repository.insert_plant_identification(
+            ident_id = botanical_repository.insert_plant_identification(
                 db,
                 analysis_id=analysis_id,
                 botanical_species_id=None,
@@ -266,6 +270,10 @@ class BotanicalIdentificationService:
                 reconciliation=reconciliation,
                 synonyms=list(top_gbif.synonyms) if top_gbif else [],
                 vernacular_names=list(top_gbif.vernacular_names) if top_gbif else [],
+                identification_id=ident_id,
+                raw_candidates=list(provider_result.candidates),
+                top_gbif=top_gbif,
+                user_gbif=user_gbif,
             )
 
         alternatives_payload = _serialize_candidates(provider_result.candidates[1:5])
@@ -294,7 +302,7 @@ class BotanicalIdentificationService:
         )
 
         provider_label = "consolidated" if gbif_matched else "plantnet"
-        botanical_repository.insert_plant_identification(
+        ident_id = botanical_repository.insert_plant_identification(
             db,
             analysis_id=analysis_id,
             botanical_species_id=species_row.id,
@@ -322,4 +330,8 @@ class BotanicalIdentificationService:
             reconciliation=reconciliation,
             synonyms=list(top_gbif.synonyms) if top_gbif else [],
             vernacular_names=list(top_gbif.vernacular_names) if top_gbif else [],
+            identification_id=ident_id,
+            raw_candidates=list(provider_result.candidates),
+            top_gbif=top_gbif,
+            user_gbif=user_gbif,
         )

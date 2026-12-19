@@ -1,20 +1,30 @@
 """Fallback multimodal AI provider implementation using xAI Grok REST API.
 
 Uses XAI_API_KEY via `Authorization: Bearer` header (never logged) against xAI's
-OpenAI-compatible `/v1/chat/completions` multimodal endpoint.
+OpenAI-compatible `/v1/chat/completions` multimodal endpoint, preserves
+`max_completion_tokens`, logs sanitized HTTP diagnostics without exposing secrets,
+and applies a single safe parameter-compatibility retry when xAI rejects optional
+parameters (such as `response_format` or `temperature`) on reasoning models.
 """
 
 import base64
+import logging
 import time
 from typing import Literal
 
 import httpx
 
 from app.core.config import Settings
-from app.services.ai.base import parse_structured_ai_json
+from app.services.ai.base import (
+    parse_structured_ai_json,
+    prepare_ai_vision_image,
+    sanitize_provider_error,
+)
 from app.services.ai.errors import AIProviderError
 from app.services.ai.prompts import SYSTEM_INSTRUCTIONS, build_user_prompt
 from app.services.ai.schemas import AIAnalysisRequest, AIResponseSchema, AIUsageMetadata
+
+logger = logging.getLogger("folhalab.ai.grok")
 
 
 class GrokProvider:
@@ -31,6 +41,7 @@ class GrokProvider:
         self._base_url = settings.xai_base_url.rstrip("/")
         self._timeout = settings.ai_request_timeout_seconds
         self._max_output_tokens = settings.ai_max_output_tokens
+        self._vision_max_dim = settings.ai_vision_max_dimension_px
         self._http_client = http_client
 
     @property
@@ -44,6 +55,28 @@ class GrokProvider:
     @property
     def is_configured(self) -> bool:
         return bool(self._api_key)
+
+    def _build_payload(
+        self,
+        user_content: list[dict[str, object]],
+        *,
+        include_optional_controls: bool = True,
+        include_max_completion_tokens: bool = True,
+    ) -> dict[str, object]:
+        # Grok-4 models require `max_completion_tokens` (legacy `max_tokens` fails with HTTP 400)
+        payload: dict[str, object] = {
+            "model": self._model,
+            "messages": [
+                {"role": "system", "content": SYSTEM_INSTRUCTIONS},
+                {"role": "user", "content": user_content},
+            ],
+        }
+        if include_max_completion_tokens:
+            payload["max_completion_tokens"] = self._max_output_tokens
+        if include_optional_controls:
+            payload["temperature"] = 0.2
+            payload["response_format"] = {"type": "json_object"}
+        return payload
 
     def analyze(
         self,
@@ -61,16 +94,26 @@ class GrokProvider:
                 latency_ms=0,
             )
 
-        encoded_detail = base64.b64encode(request.image_bytes).decode("ascii")
-        detail_uri = f"data:{request.mime_type};base64,{encoded_detail}"
+        detail_bytes, detail_mime = prepare_ai_vision_image(
+            request.image_bytes,
+            request.mime_type,
+            max_dimension_px=self._vision_max_dim,
+        )
+        encoded_detail = base64.b64encode(detail_bytes).decode("ascii")
+        detail_uri = f"data:{detail_mime};base64,{encoded_detail}"
         endpoint = f"{self._base_url}/chat/completions"
 
         user_content: list[dict[str, object]] = [
             {"type": "text", "text": build_user_prompt(request)},
         ]
         if request.overview_image_bytes is not None and request.overview_mime_type is not None:
-            encoded_overview = base64.b64encode(request.overview_image_bytes).decode("ascii")
-            overview_uri = f"data:{request.overview_mime_type};base64,{encoded_overview}"
+            ov_bytes, ov_mime = prepare_ai_vision_image(
+                request.overview_image_bytes,
+                request.overview_mime_type,
+                max_dimension_px=self._vision_max_dim,
+            )
+            encoded_overview = base64.b64encode(ov_bytes).decode("ascii")
+            overview_uri = f"data:{ov_mime};base64,{encoded_overview}"
             user_content.extend(
                 [
                     {
@@ -94,58 +137,53 @@ class GrokProvider:
         else:
             user_content.append({"type": "image_url", "image_url": {"url": detail_uri}})
 
-        # Grok-4 models require `max_completion_tokens` (legacy `max_tokens` fails with HTTP 400)
-        payload = {
-            "model": self._model,
-            "temperature": 0.2,
-            "max_completion_tokens": self._max_output_tokens,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": SYSTEM_INSTRUCTIONS},
-                {"role": "user", "content": user_content},
-            ],
-        }
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self._api_key}",
         }
+        payload = self._build_payload(user_content, include_optional_controls=True)
 
         started = time.perf_counter()
-        try:
-            client = self._http_client or httpx.Client(timeout=self._timeout)
-            should_close = self._http_client is None
-            try:
-                response = client.post(endpoint, json=payload, headers=headers)
-            finally:
-                if should_close:
-                    client.close()
-        except httpx.TimeoutException as exc:
-            elapsed = int((time.perf_counter() - started) * 1000)
-            raise AIProviderError(
-                "Timeout ao consultar o provedor Grok (xAI).",
-                provider=self.provider_name,
-                model=self._model,
-                error_category="timeout",
-                status_for_log="timeout",
-                retryable=True,
-                fallback_eligible=False,
-                latency_ms=elapsed,
-            ) from exc
-        except httpx.HTTPError as exc:
-            elapsed = int((time.perf_counter() - started) * 1000)
-            raise AIProviderError(
-                "Falha de comunicacao ao consultar o provedor Grok (xAI).",
-                provider=self.provider_name,
-                model=self._model,
-                error_category="network_error",
-                status_for_log="error",
-                retryable=True,
-                fallback_eligible=False,
-                latency_ms=elapsed,
-            ) from exc
+        response = self._post(endpoint, payload, headers, started)
+
+        # Safe compatibility retry: if xAI rejects optional parameters (e.g., response_format,
+        # temperature, or max_completion_tokens) with HTTP 400, retry once with minimal payload.
+        if response.status_code == 400:
+            err_detail = self._extract_error_detail(response)
+            lowered = err_detail.lower()
+            is_model_or_image_err = any(
+                k in lowered
+                for k in ("model not found", "does not exist", "invalid model", "image", "mime")
+            )
+            is_param_err = any(
+                k in lowered
+                for k in (
+                    "not supported",
+                    "unsupported",
+                    "unknown field",
+                    "invalid argument",
+                    "response_format",
+                    "temperature",
+                    "max_completion_tokens",
+                    "json_object",
+                )
+            )
+            if is_param_err and not is_model_or_image_err:
+                drop_max_tokens = "max_completion_tokens" in lowered
+                logger.warning(
+                    "Grok HTTP 400 parameter mismatch model=%s detail=%s; retrying minimal payload",
+                    self._model,
+                    err_detail,
+                )
+                minimal_payload = self._build_payload(
+                    user_content,
+                    include_optional_controls=False,
+                    include_max_completion_tokens=not drop_max_tokens,
+                )
+                response = self._post(endpoint, minimal_payload, headers, started)
 
         elapsed = int((time.perf_counter() - started) * 1000)
-        self._raise_for_http_status(response.status_code, elapsed)
+        self._raise_for_http_status(response, elapsed)
 
         try:
             body = response.json()
@@ -179,10 +217,89 @@ class GrokProvider:
         )
         return validated, usage
 
-    def _raise_for_http_status(self, status_code: int, elapsed: int) -> None:
+    def _post(
+        self,
+        endpoint: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        started: float,
+    ) -> httpx.Response:
+        try:
+            client = self._http_client or httpx.Client(timeout=self._timeout)
+            should_close = self._http_client is None
+            try:
+                return client.post(endpoint, json=payload, headers=headers)
+            finally:
+                if should_close:
+                    client.close()
+        except httpx.TimeoutException as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            logger.warning("Grok timeout model=%s latency_ms=%d", self._model, elapsed)
+            raise AIProviderError(
+                "Timeout ao consultar o provedor Grok (xAI).",
+                provider=self.provider_name,
+                model=self._model,
+                error_category="timeout",
+                status_for_log="timeout",
+                retryable=True,
+                fallback_eligible=False,
+                latency_ms=elapsed,
+            ) from exc
+        except httpx.HTTPError as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            logger.warning(
+                "Grok network error model=%s error=%s latency_ms=%d",
+                self._model,
+                type(exc).__name__,
+                elapsed,
+            )
+            raise AIProviderError(
+                "Falha de comunicacao ao consultar o provedor Grok (xAI).",
+                provider=self.provider_name,
+                model=self._model,
+                error_category="network_error",
+                status_for_log="error",
+                retryable=True,
+                fallback_eligible=False,
+                latency_ms=elapsed,
+            ) from exc
+
+    @staticmethod
+    def _extract_error_detail(response: httpx.Response) -> str:
+        try:
+            err_body = response.json()
+            if isinstance(err_body, dict):
+                parts: list[str] = []
+                if err_body.get("code"):
+                    parts.append(str(err_body["code"]))
+                err_val = err_body.get("error")
+                if isinstance(err_val, dict):
+                    parts.append(str(err_val.get("type") or ""))
+                    parts.append(str(err_val.get("message") or ""))
+                elif isinstance(err_val, str):
+                    parts.append(err_val)
+                if err_body.get("message") and not parts:
+                    parts.append(str(err_body["message"]))
+                return sanitize_provider_error(" ".join(p for p in parts if p))
+        except ValueError:
+            pass
+        return sanitize_provider_error(response.text)
+
+    def _raise_for_http_status(self, response: httpx.Response, elapsed: int) -> None:
+        status_code = response.status_code
         if status_code < 400:
             return
+
+        detail = self._extract_error_detail(response)
+        lowered = detail.lower()
+
         if status_code == 429:
+            logger.warning(
+                "Grok HTTP 429 model=%s latency_ms=%d detail=%s",
+                self._model,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
                 "Limite de requisicoes (429) atingido no Grok (xAI).",
                 provider=self.provider_name,
@@ -194,6 +311,13 @@ class GrokProvider:
                 latency_ms=elapsed,
             )
         if status_code in (401, 403):
+            logger.warning(
+                "Grok auth error HTTP %d model=%s latency_ms=%d detail=%s",
+                status_code,
+                self._model,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
                 "Credencial ou permissao rejeitada pelo Grok (xAI).",
                 provider=self.provider_name,
@@ -204,18 +328,61 @@ class GrokProvider:
                 fallback_eligible=False,
                 latency_ms=elapsed,
             )
-        if status_code == 400:
+        if status_code == 404 or any(
+            k in lowered for k in ("model not found", "does not exist", "invalid model")
+        ):
+            logger.warning(
+                "Grok model unavailable HTTP %d model=%s latency_ms=%d detail=%s",
+                status_code,
+                self._model,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
-                "Requisicao rejeitada por validacao no Grok (HTTP 400).",
+                f"Modelo Grok indisponivel ou inexistente ({self._model}).",
                 provider=self.provider_name,
                 model=self._model,
-                error_category="invalid_input",
+                error_category="model_unavailable",
+                status_for_log="error",
+                retryable=False,
+                fallback_eligible=False,
+                latency_ms=elapsed,
+            )
+        if status_code in (400, 415):
+            if status_code == 415 or any(
+                k in lowered for k in ("image", "mime", "unsupported med")
+            ):
+                category = "image_unsupported"
+            elif any(k in lowered for k in ("not supported", "unsupported", "unknown field")):
+                category = "unsupported_parameter"
+            else:
+                category = "invalid_input"
+            logger.warning(
+                "Grok HTTP %d model=%s category=%s latency_ms=%d detail=%s",
+                status_code,
+                self._model,
+                category,
+                elapsed,
+                detail,
+            )
+            raise AIProviderError(
+                f"Requisicao rejeitada por validacao no Grok (HTTP {status_code}).",
+                provider=self.provider_name,
+                model=self._model,
+                error_category=category,
                 status_for_log="error",
                 retryable=False,
                 fallback_eligible=False,
                 latency_ms=elapsed,
             )
         if status_code >= 500 or status_code == 408:
+            logger.warning(
+                "Grok transient HTTP %d model=%s latency_ms=%d detail=%s",
+                status_code,
+                self._model,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
                 f"Indisponibilidade temporaria do Grok (HTTP {status_code}).",
                 provider=self.provider_name,
@@ -226,6 +393,13 @@ class GrokProvider:
                 fallback_eligible=False,
                 latency_ms=elapsed,
             )
+        logger.warning(
+            "Grok HTTP %d model=%s latency_ms=%d detail=%s",
+            status_code,
+            self._model,
+            elapsed,
+            detail,
+        )
         raise AIProviderError(
             f"Erro HTTP {status_code} ao consultar Grok (xAI).",
             provider=self.provider_name,

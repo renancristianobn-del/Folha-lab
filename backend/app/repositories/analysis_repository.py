@@ -59,6 +59,7 @@ class AnalysisDetailRecord:
     diagnosis_error_category: str | None = None
     reconciliation_report: dict[str, Any] | None = None
     scientific_references: list[dict[str, Any]] = field(default_factory=list)
+    provider_logs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -417,6 +418,15 @@ SQL_GET_LATEST_MULTIMODAL_LOG = text(
     """
 )
 
+SQL_LIST_ANALYSIS_PROVIDER_LOGS = text(
+    """
+    SELECT provider, model, operation, status, latency_ms, error_category
+    FROM ai_provider_logs
+    WHERE analysis_id = :analysis_id
+    ORDER BY created_at ASC
+    """
+)
+
 SQL_USER_DASHBOARD_STATS = text(
     """
     SELECT
@@ -655,6 +665,11 @@ def get_analysis_detail_for_user(
         .mappings()
         .first()
     )
+    provider_log_rows = (
+        session.execute(SQL_LIST_ANALYSIS_PROVIDER_LOGS, {"analysis_id": analysis_id})
+        .mappings()
+        .all()
+    )
 
     reconciliation_report: dict[str, Any] | None = None
     if ident_row is not None:
@@ -725,6 +740,7 @@ def get_analysis_detail_for_user(
         diagnosis_error_category=diagnosis_error_category,
         reconciliation_report=reconciliation_report,
         scientific_references=scientific_references,
+        provider_logs=[dict(row) for row in provider_log_rows],
     )
 
 

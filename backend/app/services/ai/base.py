@@ -1,12 +1,60 @@
-"""Common provider protocol for decoupled multimodal AI implementations."""
+"""Common provider protocol and shared multimodal helpers (vision resize, JSON validation)."""
 
 import json
+import re
+from io import BytesIO
 from typing import Literal, Protocol
 
+from PIL import Image, UnidentifiedImageError
 from pydantic import ValidationError
 
 from app.services.ai.errors import AIProviderError
 from app.services.ai.schemas import AIAnalysisRequest, AIResponseSchema, AIUsageMetadata
+
+_SECRET_LIKE_RE = re.compile(
+    r"(AIza[0-9A-Za-z_-]{20,}|xai-[0-9A-Za-z_-]{12,}|Bearer\s+\S+|key=[0-9A-Za-z_-]+)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_provider_error(raw_text: str | None, *, max_len: int = 160) -> str:
+    """Return a log-safe, truncated error summary stripped of credentials or URLs."""
+    if not raw_text:
+        return ""
+    cleaned = _SECRET_LIKE_RE.sub("[REDACTED]", raw_text)
+    cleaned = " ".join(cleaned.split())
+    return cleaned[:max_len]
+
+
+def prepare_ai_vision_image(
+    image_bytes: bytes,
+    mime_type: str,
+    *,
+    max_dimension_px: int = 1024,
+) -> tuple[bytes, str]:
+    """Downscale large images for fast multimodal AI ingestion without touching stored originals.
+
+    Falls back gracefully to original bytes when given synthetic non-image byte buffers in tests.
+    """
+    if len(image_bytes) < 64:
+        return image_bytes, mime_type
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            width, height = img.size
+            if (
+                max(width, height) <= max_dimension_px
+                and mime_type == "image/jpeg"
+                and len(image_bytes) <= 220_000
+            ):
+                return image_bytes, mime_type
+            rgb = img.convert("RGB")
+            if max(rgb.width, rgb.height) > max_dimension_px:
+                rgb.thumbnail((max_dimension_px, max_dimension_px), Image.Resampling.LANCZOS)
+            out = BytesIO()
+            rgb.save(out, format="JPEG", quality=82, optimize=True)
+            return out.getvalue(), "image/jpeg"
+    except (UnidentifiedImageError, OSError, ValueError):
+        return image_bytes, mime_type
 
 
 class AIProvider(Protocol):

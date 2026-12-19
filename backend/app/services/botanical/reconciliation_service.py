@@ -104,8 +104,31 @@ class UserPlantHypothesis:
 
 
 @dataclass(frozen=True)
+class MultimodalMorphologyEvidence:
+    """Single independent multimodal AI morphological verification signal (Gemini OR Grok).
+
+    Never aggregates two correlated LLM outputs; absence (`unavailable`) explicitly
+    reduces support and is never treated as agreement.
+    """
+
+    provider_used: Literal["gemini", "grok", "none"] = "none"
+    species_compatibility: Literal["compatible", "uncertain", "contradictory", "unavailable"] = (
+        "unavailable"
+    )
+    cross_photo_compatible: bool | None = None
+    rationale: str | None = None
+
+
+DEFAULT_CALIBRATION_NOTE = (
+    "Probabilidade calibrada indisponível até validação empírica sobre corpus fotográfico "
+    "rotulado por especialistas. O score Pl@ntNet e o índice de sustentação não equivalem "
+    "a probabilidade estatística calibrada de acerto."
+)
+
+
+@dataclass(frozen=True)
 class TaxonomicReconciliationReport:
-    """Auditable botanical reconciliation outcome combining visual, GBIF, quality & user data."""
+    """Auditable botanical reconciliation separating raw score, evidence support, & calibration."""
 
     status: Literal["completed", "inconclusive"]
     confidence_tier: Literal["high", "moderate", "low", "inconclusive"]
@@ -126,6 +149,16 @@ class TaxonomicReconciliationReport:
     limitations: list[str] = field(default_factory=list)
     requires_new_photos: bool = False
     summary_notice: str = ""
+    evidence_support_index: float = 0.0
+    calibrated_probability: float | None = None
+    calibration_status: Literal[
+        "not_empirically_validated",
+        "experimental",
+        "empirically_validated",
+    ] = "not_empirically_validated"
+    calibration_note: str = DEFAULT_CALIBRATION_NOTE
+    missing_evidences: list[str] = field(default_factory=list)
+    evidence_breakdown: dict[str, object] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -133,6 +166,12 @@ class TaxonomicReconciliationReport:
             "confidence_tier": self.confidence_tier,
             "raw_provider_score": self.raw_provider_score,
             "top_margin": self.top_margin,
+            "evidence_support_index": self.evidence_support_index,
+            "calibrated_probability": self.calibrated_probability,
+            "calibration_status": self.calibration_status,
+            "calibration_note": self.calibration_note,
+            "missing_evidences": list(self.missing_evidences),
+            "evidence_breakdown": dict(self.evidence_breakdown),
             "divergence_detected": self.divergence_detected,
             "user_alignment": self.user_alignment,
             "user_declared_resolved_scientific_name": self.user_declared_resolved_scientific_name,
@@ -143,6 +182,29 @@ class TaxonomicReconciliationReport:
             "requires_new_photos": self.requires_new_photos,
             "summary_notice": self.summary_notice,
         }
+
+
+def _taxonomic_distance(
+    top: BotanicalCandidate,
+    second: BotanicalCandidate | None,
+    canonical_family: str | None,
+    canonical_genus: str | None,
+) -> Literal["single_candidate", "same_genus", "same_family", "different_family"]:
+    if second is None:
+        return "single_candidate"
+    top_genus = normalize_taxon_text(canonical_genus or top.genus)
+    if not top_genus and top.scientific_name:
+        top_genus = normalize_taxon_text(top.scientific_name.split()[0])
+    sec_genus = normalize_taxon_text(second.genus)
+    if not sec_genus and second.scientific_name:
+        sec_genus = normalize_taxon_text(second.scientific_name.split()[0])
+    if top_genus and sec_genus and top_genus == sec_genus:
+        return "same_genus"
+    top_fam = normalize_taxon_text(canonical_family or top.family)
+    sec_fam = normalize_taxon_text(second.family)
+    if top_fam and sec_fam and top_fam == sec_fam:
+        return "same_family"
+    return "different_family"
 
 
 def _match_user_against_candidate(
@@ -221,6 +283,7 @@ def reconcile_identifications(
     high_confidence_threshold: float = 0.70,
     min_margin: float = 0.12,
     dual_photo_provided: bool = False,
+    multimodal_evidence: MultimodalMorphologyEvidence | None = None,
 ) -> TaxonomicReconciliationReport:
     """Reconcile visual candidates, GBIF taxonomy, image quality, and user hypothesis."""
     favorable: list[str] = []
@@ -410,8 +473,146 @@ def reconcile_identifications(
                 "evidência morfológica suficiente."
             )
 
-    # Determine calibrated qualitative confidence tier & status
-    if quality_unusable or raw_score < min_confidence:
+    # Evaluate multimodal morphological verification (independent single-LLM evidence, if run)
+    missing_evidences: list[str] = []
+    if not dual_photo_provided:
+        missing_evidences.append("Fotografia complementar (visão geral/detalhamento ausente)")
+    if not (top_gbif and top_gbif.matched):
+        missing_evidences.append("Validação nomenclatural GBIF indisponível")
+
+    mm_compat = (
+        multimodal_evidence.species_compatibility if multimodal_evidence is not None else None
+    )
+    mm_provider = multimodal_evidence.provider_used if multimodal_evidence is not None else "none"
+    mm_cross_ok = (
+        multimodal_evidence.cross_photo_compatible if multimodal_evidence is not None else None
+    )
+    multimodal_contradiction = False
+    multimodal_missing = False
+
+    if multimodal_evidence is not None:
+        if mm_compat == "compatible":
+            label = "Gemini" if mm_provider == "gemini" else "Grok (fallback)"
+            favorable.append(
+                f"Compatibilidade morfológica confirmada pela análise multimodal ({label})."
+            )
+            if mm_cross_ok is False:
+                contrary.append(
+                    "Incompatibilidade aparente entre a Fotografia A e a Fotografia B."
+                )
+        elif mm_compat == "uncertain":
+            limitations.append(
+                "A análise multimodal considerou os traços morfológicos inconclusivos para "
+                "confirmação definitiva da espécie."
+            )
+        elif mm_compat == "contradictory":
+            multimodal_contradiction = True
+            contrary.append(
+                "A análise morfológica multimodal apontou contradição entre os traços visíveis "
+                f"e a espécie candidata ({canonical_sci})."
+            )
+        else:
+            multimodal_missing = True
+            missing_evidences.append(
+                "Verificação morfológica multimodal (Gemini/Grok indisponíveis nesta execução)"
+            )
+            limitations.append(
+                "Análise morfológica multimodal indisponível nesta execução; ausência de "
+                "verificação visual independente reduz a sustentação final."
+            )
+
+    # Compute transparent, non-double-counting Evidence Support Index (0.0 .. 1.0)
+    second_cand = candidates[1] if len(candidates) > 1 else None
+    third_score = round(candidates[2].confidence_score, 4) if len(candidates) > 2 else None
+    taxonomic_dist = _taxonomic_distance(top, second_cand, canonical_family, canonical_genus)
+
+    visual_component = min(0.50, max(0.0, raw_score * 0.50))
+    margin_component = min(0.15, max(0.0, (margin / 0.40) * 0.15))
+    if taxonomic_dist == "same_genus" and margin < 0.25:
+        margin_component *= 0.80
+    photo_component = (0.08 if dual_photo_provided else 0.02) + (
+        0.0 if quality_degraded else 0.07
+    )
+    gbif_component = (
+        0.05
+        if (top_gbif and top_gbif.matched and top_gbif.taxonomic_status == "ACCEPTED")
+        else (0.03 if (top_gbif and top_gbif.matched) else 0.0)
+    )
+    if multimodal_evidence is None:
+        # Pre-AI initial pass: reserve 0.15 weight until multimodal confirmation executes
+        multimodal_component = 0.0
+    elif mm_compat == "compatible":
+        multimodal_component = 0.10 if mm_cross_ok is False else 0.15
+    elif mm_compat == "uncertain":
+        multimodal_component = 0.03
+    elif mm_compat == "contradictory":
+        multimodal_component = -0.30
+    else:
+        multimodal_component = 0.0
+
+    penalties = 0.0
+    if quality_degraded:
+        penalties += 0.20
+    if divergence_detected:
+        penalties += 0.35
+    if mm_cross_ok is False:
+        penalties += 0.15
+
+    raw_support = (
+        visual_component
+        + margin_component
+        + photo_component
+        + gbif_component
+        + multimodal_component
+        - penalties
+    )
+    evidence_support_index = round(min(1.0, max(0.0, raw_support)), 4)
+
+    evidence_breakdown: dict[str, object] = {
+        "visual_signal": {
+            "provider": "plantnet",
+            "top1_score": raw_score,
+            "top2_score": round(second_score, 4) if len(candidates) > 1 else None,
+            "top3_score": third_score,
+            "top1_top2_margin": margin,
+            "taxonomic_distance_top1_top2": taxonomic_dist,
+            "weight_contribution": round(visual_component + margin_component, 4),
+        },
+        "photographic_evidence": {
+            "dual_photo_provided": dual_photo_provided,
+            "detail_quality_tier": detail_quality.quality_tier if detail_quality else None,
+            "overview_quality_tier": overview_quality.quality_tier if overview_quality else None,
+            "quality_degraded": quality_degraded,
+            "weight_contribution": round(photo_component, 4),
+        },
+        "taxonomic_validation": {
+            "provider": "gbif",
+            "matched": bool(top_gbif and top_gbif.matched),
+            "taxonomic_status": top_gbif.taxonomic_status if top_gbif else None,
+            "is_visual_confirmation": False,
+            "weight_contribution": round(gbif_component, 4),
+        },
+        "multimodal_morphology": {
+            "provider_used": mm_provider,
+            "species_compatibility": mm_compat or "not_evaluated",
+            "cross_photo_compatible": mm_cross_ok,
+            "weight_contribution": round(multimodal_component, 4),
+        },
+        "user_hypothesis_check": {
+            "alignment": user_alignment,
+            "divergence_detected": divergence_detected,
+        },
+        "penalties_applied": round(penalties, 4),
+        "formula_note": (
+            "Índice de sustentação não-aditivo entre provedores (máx. 0,50 visual + "
+            "0,15 margem + 0,15 qualidade/par fotográfico + 0,05 nomenclatura GBIF + "
+            "0,15 morfologia multimodal única - penalidades). Não equivale a probabilidade "
+            "estatística calibrada."
+        ),
+    }
+
+    # Determine qualitative confidence tier & status (3 primary outcomes + low)
+    if quality_unusable or raw_score < min_confidence or multimodal_contradiction:
         status: Literal["completed", "inconclusive"] = "inconclusive"
         tier: Literal["high", "moderate", "low", "inconclusive"] = "inconclusive"
         requires_new_photos = True
@@ -429,8 +630,12 @@ def reconcile_identifications(
         requires_new_photos = True
     elif raw_score >= high_confidence_threshold and margin >= min_margin and dual_photo_provided:
         status = "completed"
-        tier = "high" if (top_gbif and top_gbif.matched) else "moderate"
-        requires_new_photos = False
+        # Missing multimodal morphology (Gemini + Grok unavailable) caps support at moderate
+        if multimodal_missing or mm_compat == "uncertain" or mm_cross_ok is False:
+            tier = "moderate"
+        else:
+            tier = "high" if (top_gbif and top_gbif.matched) else "moderate"
+        requires_new_photos = mm_cross_ok is False
     elif raw_score >= min_confidence and margin >= min_margin:
         status = "completed"
         tier = "moderate"
@@ -447,6 +652,11 @@ def reconcile_identifications(
             f"({canonical_sci}). Reavalie as evidências morfológicas ou envie novas fotos "
             f"aproximadas das folhas maduras para confirmação."
         )
+    elif multimodal_contradiction:
+        summary_notice = (
+            f"A análise morfológica multimodal encontrou sinais incompatíveis com {canonical_sci}. "
+            "A identificação foi mantida como não conclusiva até nova verificação."
+        )
     elif status == "inconclusive":
         summary_notice = (
             "Identificação não conclusiva com base nas fotografias atuais. "
@@ -455,18 +665,27 @@ def reconcile_identifications(
         )
     elif tier == "low":
         summary_notice = (
-            f"Identificação preliminar de baixa confiança para {canonical_sci}. "
+            f"Identificação preliminar de baixa sustentação para {canonical_sci}. "
             "Considere enviar fotografias mais próximas das folhas, nervuras e margens."
         )
     elif tier == "moderate":
-        summary_notice = (
-            f"Identificação provável com confiança moderada para {canonical_sci} "
-            "(validada via Pl@ntNet e GBIF). A pontuação visual não representa certeza absoluta."
-        )
+        if multimodal_missing:
+            summary_notice = (
+                f"Identificação provável com sustentação moderada para {canonical_sci} "
+                "(Pl@ntNet + GBIF; verificação morfológica multimodal indisponível). "
+                "O score visual bruto não representa probabilidade calibrada."
+            )
+        else:
+            summary_notice = (
+                f"Identificação provável com sustentação moderada para {canonical_sci}. "
+                "Recomenda-se confirmação visual em campo; o score bruto não equivale a "
+                "probabilidade calibrada."
+            )
     else:
         summary_notice = (
-            f"Identificação provável com alta sustentação visual e taxonômica para {canonical_sci} "
-            "(Pl@ntNet multi-imagem + GBIF). Ainda assim, confirme características em campo."
+            f"Identificação provável com alta sustentação de evidências para {canonical_sci} "
+            "(Pl@ntNet multi-imagem, nomenclatura GBIF e análise morfológica convergentes). "
+            "Probabilidade estatística calibrada permanece indisponível até validação empírica."
         )
 
     return TaxonomicReconciliationReport(
@@ -483,4 +702,10 @@ def reconcile_identifications(
         limitations=limitations,
         requires_new_photos=requires_new_photos,
         summary_notice=summary_notice,
+        evidence_support_index=evidence_support_index,
+        calibrated_probability=None,
+        calibration_status="not_empirically_validated",
+        calibration_note=DEFAULT_CALIBRATION_NOTE,
+        missing_evidences=missing_evidences,
+        evidence_breakdown=evidence_breakdown,
     )

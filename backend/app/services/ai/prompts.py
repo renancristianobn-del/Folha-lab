@@ -56,7 +56,9 @@ FORMATO JSON OBRIGATÓRIO:
     "leaf_arrangement": "string",
     "plant_structure": "string",
     "apparent_growth_stage": "string",
-    "cross_photo_compatibility": "string"
+    "cross_photo_compatibility": "string",
+    "morphological_species_compatibility": "compatible | uncertain | contradictory | not_evaluated",
+    "morphological_compatibility_rationale": "justificativa objetiva baseada nos traços visíveis"
   },
   "visual_observations": ["string"],
   "hypotheses": [

@@ -1,20 +1,29 @@
 """Primary multimodal AI provider implementation using Google Gemini REST API.
 
 Sends GEMINI_API_KEY exclusively via the `x-goog-api-key` HTTP header (never in URLs
-or logs) and validates JSON output strictly against `AIResponseSchema`.
+or logs), applies compact vision scaling + bounded thinkingConfig to prevent 15s timeouts
+on Gemini Flash models, classifies HTTP/schema errors granularly, and validates JSON output
+strictly against `AIResponseSchema`.
 """
 
 import base64
+import logging
 import time
 from typing import Literal
 
 import httpx
 
 from app.core.config import Settings
-from app.services.ai.base import parse_structured_ai_json
+from app.services.ai.base import (
+    parse_structured_ai_json,
+    prepare_ai_vision_image,
+    sanitize_provider_error,
+)
 from app.services.ai.errors import AIProviderError
 from app.services.ai.prompts import SYSTEM_INSTRUCTIONS, build_user_prompt
 from app.services.ai.schemas import AIAnalysisRequest, AIResponseSchema, AIUsageMetadata
+
+logger = logging.getLogger("folhalab.ai.gemini")
 
 
 class GeminiProvider:
@@ -31,6 +40,8 @@ class GeminiProvider:
         self._base_url = settings.gemini_base_url.rstrip("/")
         self._timeout = settings.ai_request_timeout_seconds
         self._max_output_tokens = settings.ai_max_output_tokens
+        self._thinking_budget = settings.ai_gemini_thinking_budget
+        self._vision_max_dim = settings.ai_vision_max_dimension_px
         self._http_client = http_client
 
     @property
@@ -44,6 +55,26 @@ class GeminiProvider:
     @property
     def is_configured(self) -> bool:
         return bool(self._api_key)
+
+    def _build_payload(
+        self,
+        user_parts: list[dict[str, object]],
+        *,
+        include_thinking_config: bool,
+    ) -> dict[str, object]:
+        gen_config: dict[str, object] = {
+            "temperature": 0.2,
+            "maxOutputTokens": self._max_output_tokens,
+            "responseMimeType": "application/json",
+        }
+        if include_thinking_config and self._thinking_budget >= 0:
+            gen_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
+
+        return {
+            "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTIONS}]},
+            "contents": [{"role": "user", "parts": user_parts}],
+            "generationConfig": gen_config,
+        }
 
     def analyze(
         self,
@@ -61,18 +92,33 @@ class GeminiProvider:
                 latency_ms=0,
             )
 
-        encoded_detail = base64.b64encode(request.image_bytes).decode("ascii")
+        detail_bytes, detail_mime = prepare_ai_vision_image(
+            request.image_bytes,
+            request.mime_type,
+            max_dimension_px=self._vision_max_dim,
+        )
+        encoded_detail = base64.b64encode(detail_bytes).decode("ascii")
         endpoint = f"{self._base_url}/models/{self._model}:generateContent"
 
         user_parts: list[dict[str, object]] = [{"text": build_user_prompt(request)}]
         if request.overview_image_bytes is not None and request.overview_mime_type is not None:
-            encoded_overview = base64.b64encode(request.overview_image_bytes).decode("ascii")
+            ov_bytes, ov_mime = prepare_ai_vision_image(
+                request.overview_image_bytes,
+                request.overview_mime_type,
+                max_dimension_px=self._vision_max_dim,
+            )
+            encoded_overview = base64.b64encode(ov_bytes).decode("ascii")
             user_parts.extend(
                 [
-                    {"text": "FOTOGRAFIA A — DETALHAMENTO (folhas, nervuras, margens, sintomas):"},
+                    {
+                        "text": (
+                            "FOTOGRAFIA A — DETALHAMENTO "
+                            "(folhas, nervuras, margens, sintomas):"
+                        )
+                    },
                     {
                         "inline_data": {
-                            "mime_type": request.mime_type,
+                            "mime_type": detail_mime,
                             "data": encoded_detail,
                         }
                     },
@@ -84,7 +130,7 @@ class GeminiProvider:
                     },
                     {
                         "inline_data": {
-                            "mime_type": request.overview_mime_type,
+                            "mime_type": ov_mime,
                             "data": encoded_overview,
                         }
                     },
@@ -94,62 +140,36 @@ class GeminiProvider:
             user_parts.append(
                 {
                     "inline_data": {
-                        "mime_type": request.mime_type,
+                        "mime_type": detail_mime,
                         "data": encoded_detail,
                     }
                 }
             )
 
-        payload = {
-            "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTIONS}]},
-            "contents": [{"role": "user", "parts": user_parts}],
-            "generationConfig": {
-                "temperature": 0.2,
-                "maxOutputTokens": self._max_output_tokens,
-                "responseMimeType": "application/json",
-            },
-        }
         headers = {
             "Content-Type": "application/json",
             "x-goog-api-key": self._api_key,
         }
+        use_thinking = self._thinking_budget >= 0
+        payload = self._build_payload(user_parts, include_thinking_config=use_thinking)
 
         started = time.perf_counter()
-        try:
-            client = self._http_client or httpx.Client(timeout=self._timeout)
-            should_close = self._http_client is None
-            try:
-                response = client.post(endpoint, json=payload, headers=headers)
-            finally:
-                if should_close:
-                    client.close()
-        except httpx.TimeoutException as exc:
-            elapsed = int((time.perf_counter() - started) * 1000)
-            raise AIProviderError(
-                "Timeout ao consultar o provedor Gemini.",
-                provider=self.provider_name,
-                model=self._model,
-                error_category="timeout",
-                status_for_log="timeout",
-                retryable=True,
-                fallback_eligible=True,
-                latency_ms=elapsed,
-            ) from exc
-        except httpx.HTTPError as exc:
-            elapsed = int((time.perf_counter() - started) * 1000)
-            raise AIProviderError(
-                "Falha de comunicacao ao consultar o provedor Gemini.",
-                provider=self.provider_name,
-                model=self._model,
-                error_category="network_error",
-                status_for_log="error",
-                retryable=True,
-                fallback_eligible=True,
-                latency_ms=elapsed,
-            ) from exc
+        response = self._post(endpoint, payload, headers, started)
+
+        # If a custom Gemini model rejects thinkingConfig with HTTP 400, retry once without it
+        if response.status_code == 400 and use_thinking:
+            err_detail = self._extract_error_detail(response)
+            lowered = err_detail.lower()
+            if any(k in lowered for k in ("thinkingconfig", "thinkingbudget", "unknown name")):
+                logger.warning(
+                    "Gemini model=%s rejected thinkingConfig; retrying once without it",
+                    self._model,
+                )
+                fallback_payload = self._build_payload(user_parts, include_thinking_config=False)
+                response = self._post(endpoint, fallback_payload, headers, started)
 
         elapsed = int((time.perf_counter() - started) * 1000)
-        self._raise_for_http_status(response.status_code, elapsed)
+        self._raise_for_http_status(response, elapsed)
 
         try:
             body = response.json()
@@ -183,21 +203,105 @@ class GeminiProvider:
         )
         return validated, usage
 
-    def _raise_for_http_status(self, status_code: int, elapsed: int) -> None:
+    def _post(
+        self,
+        endpoint: str,
+        payload: dict[str, object],
+        headers: dict[str, str],
+        started: float,
+    ) -> httpx.Response:
+        try:
+            client = self._http_client or httpx.Client(timeout=self._timeout)
+            should_close = self._http_client is None
+            try:
+                return client.post(endpoint, json=payload, headers=headers)
+            finally:
+                if should_close:
+                    client.close()
+        except httpx.TimeoutException as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            logger.warning("Gemini timeout model=%s latency_ms=%d", self._model, elapsed)
+            raise AIProviderError(
+                "Timeout ao consultar o provedor Gemini.",
+                provider=self.provider_name,
+                model=self._model,
+                error_category="timeout",
+                status_for_log="timeout",
+                retryable=True,
+                fallback_eligible=True,
+                latency_ms=elapsed,
+            ) from exc
+        except httpx.HTTPError as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            logger.warning(
+                "Gemini network error model=%s error=%s latency_ms=%d",
+                self._model,
+                type(exc).__name__,
+                elapsed,
+            )
+            raise AIProviderError(
+                "Falha de comunicacao ao consultar o provedor Gemini.",
+                provider=self.provider_name,
+                model=self._model,
+                error_category="network_error",
+                status_for_log="error",
+                retryable=True,
+                fallback_eligible=True,
+                latency_ms=elapsed,
+            ) from exc
+
+    @staticmethod
+    def _extract_error_detail(response: httpx.Response) -> str:
+        try:
+            err_body = response.json()
+            if isinstance(err_body, dict):
+                err_obj = err_body.get("error")
+                if isinstance(err_obj, dict):
+                    parts = [
+                        str(err_obj.get("status") or ""),
+                        str(err_obj.get("message") or ""),
+                    ]
+                    return sanitize_provider_error(" ".join(p for p in parts if p))
+                if isinstance(err_obj, str):
+                    return sanitize_provider_error(err_obj)
+        except ValueError:
+            pass
+        return sanitize_provider_error(response.text)
+
+    def _raise_for_http_status(self, response: httpx.Response, elapsed: int) -> None:
+        status_code = response.status_code
         if status_code < 400:
             return
+
+        detail = self._extract_error_detail(response)
+        lowered = detail.lower()
+
         if status_code == 429:
+            category = "rate_limited"
+            logger.warning(
+                "Gemini HTTP 429 model=%s latency_ms=%d detail=%s",
+                self._model,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
                 "Limite de requisicoes (429) atingido no Gemini.",
                 provider=self.provider_name,
                 model=self._model,
-                error_category="rate_limited",
+                error_category=category,
                 status_for_log="rate_limited",
                 retryable=True,
                 fallback_eligible=True,
                 latency_ms=elapsed,
             )
         if status_code in (401, 403):
+            logger.warning(
+                "Gemini auth error HTTP %d model=%s latency_ms=%d detail=%s",
+                status_code,
+                self._model,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
                 "Credencial ou permissao rejeitada pelo Gemini.",
                 provider=self.provider_name,
@@ -208,18 +312,54 @@ class GeminiProvider:
                 fallback_eligible=False,
                 latency_ms=elapsed,
             )
+        if status_code == 404 or "not found" in lowered or (
+            "model" in lowered and "exist" in lowered
+        ):
+            logger.warning(
+                "Gemini model unavailable HTTP %d model=%s latency_ms=%d detail=%s",
+                status_code,
+                self._model,
+                elapsed,
+                detail,
+            )
+            raise AIProviderError(
+                f"Modelo Gemini indisponivel ou inexistente ({self._model}).",
+                provider=self.provider_name,
+                model=self._model,
+                error_category="model_unavailable",
+                status_for_log="error",
+                retryable=False,
+                fallback_eligible=True,
+                latency_ms=elapsed,
+            )
         if status_code == 400:
+            is_image_err = any(k in lowered for k in ("image", "mime", "inline_data", "unable to"))
+            category = "image_unsupported" if is_image_err else "invalid_input"
+            logger.warning(
+                "Gemini HTTP 400 model=%s category=%s latency_ms=%d detail=%s",
+                self._model,
+                category,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
                 "Requisicao rejeitada por validacao no Gemini (HTTP 400).",
                 provider=self.provider_name,
                 model=self._model,
-                error_category="invalid_input",
+                error_category=category,
                 status_for_log="error",
                 retryable=False,
                 fallback_eligible=False,
                 latency_ms=elapsed,
             )
         if status_code >= 500 or status_code == 408:
+            logger.warning(
+                "Gemini transient HTTP %d model=%s latency_ms=%d detail=%s",
+                status_code,
+                self._model,
+                elapsed,
+                detail,
+            )
             raise AIProviderError(
                 f"Indisponibilidade temporaria do Gemini (HTTP {status_code}).",
                 provider=self.provider_name,
@@ -230,6 +370,14 @@ class GeminiProvider:
                 fallback_eligible=True,
                 latency_ms=elapsed,
             )
+
+        logger.warning(
+            "Gemini HTTP %d model=%s latency_ms=%d detail=%s",
+            status_code,
+            self._model,
+            elapsed,
+            detail,
+        )
         raise AIProviderError(
             f"Erro HTTP {status_code} ao consultar Gemini.",
             provider=self.provider_name,
@@ -255,7 +403,12 @@ class GeminiProvider:
                 latency_ms=elapsed,
             )
         parts = ((candidates[0].get("content") or {}).get("parts")) or []
-        texts = [str(part["text"]) for part in parts if isinstance(part, dict) and part.get("text")]
+        # Skip internal thought parts when present; keep final textual JSON output
+        texts = [
+            str(part["text"])
+            for part in parts
+            if isinstance(part, dict) and part.get("text") and not part.get("thought")
+        ]
         if not texts:
             raise AIProviderError(
                 "Gemini retornou resposta sem conteudo textual JSON.",
