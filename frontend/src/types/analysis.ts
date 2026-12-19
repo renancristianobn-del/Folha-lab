@@ -45,7 +45,11 @@ export interface HealthDiagnostic {
 export interface EnvironmentalAssessment {
   apparent_soil_characteristics: {
     image_context?: string;
+    surface_texture?: string;
+    compaction_signs?: string;
+    growth_space_note?: string;
     visual_note?: string;
+    unverifiable_factors?: string[];
   };
   lighting_assessment: string;
   drainage_assessment: string;
@@ -74,6 +78,10 @@ export interface PlantAnalysisDetail extends PlantAnalysisSummary {
   taxonomic_rank: string | null;
   identification_provider: string | null;
   identification_notice: string | null;
+  diagnosis_provider?: string | null;
+  diagnosis_model?: string | null;
+  diagnosis_used_fallback?: boolean;
+  diagnosis_notice?: string | null;
   images: PlantImageSummary[];
   alternatives: BotanicalAlternative[];
   health_diagnostic: HealthDiagnostic | null;

@@ -16,6 +16,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 ROOT_DIR = Path(__file__).resolve().parents[3]
 DEFAULT_ENV_FILE = ROOT_DIR / ".env"
 
+StorageBackendType = Literal["local", "imagekit"]
+
 DEV_DEFAULT_AUTH_SECRET = "dev-only-insecure-secret-change-before-production-0123456789"
 INSECURE_SECRET_PLACEHOLDERS = {
     DEV_DEFAULT_AUTH_SECRET,
@@ -108,12 +110,19 @@ class Settings(BaseSettings):
     auth_login_window_seconds: int = Field(default=300, ge=30, le=3600)
     trust_proxy_headers: bool = Field(default=False)
 
-    # Storage & secure image processing
-    storage_backend: Literal["local"] = Field(default="local")
+    # Storage & secure image processing (default 'local'; 'imagekit' for external media storage)
+    storage_backend: StorageBackendType = Field(default="local")
     storage_local_path: str = Field(default="./storage/uploads")
     max_upload_size_mb: int = Field(default=10, ge=1, le=20)
     max_image_dimension_px: int = Field(default=2048, ge=256, le=8192)
     max_image_pixels: int = Field(default=25_000_000, ge=1_000_000, le=100_000_000)
+
+    # ImageKit (official external private image storage)
+    imagekit_private_key: str | None = Field(default=None)
+    imagekit_public_key: str | None = Field(default=None)
+    imagekit_url_endpoint: str | None = Field(default=None)
+    imagekit_timeout_seconds: float = Field(default=15.0, ge=2.0, le=60.0)
+    imagekit_signed_url_expire_seconds: int = Field(default=300, ge=30, le=3600)
 
     # Botanical identification providers (Pl@ntNet + GBIF)
     plantnet_api_key: str | None = Field(default=None)
@@ -122,6 +131,20 @@ class Settings(BaseSettings):
     gbif_base_url: str = Field(default="https://api.gbif.org/v1")
     botanical_http_timeout_seconds: float = Field(default=12.0, ge=2.0, le=60.0)
     botanical_min_confidence: float = Field(default=0.35, ge=0.05, le=0.95)
+
+    # Multimodal AI providers (Gemini primary + Grok/xAI fallback)
+    # Official model IDs verified on 2026-12-18 via ai.google.dev & docs.x.ai
+    gemini_api_key: str | None = Field(default=None)
+    xai_api_key: str | None = Field(default=None)
+    ai_primary_provider: Literal["gemini", "grok"] = Field(default="gemini")
+    ai_fallback_enabled: bool = Field(default=True)
+    ai_request_timeout_seconds: float = Field(default=25.0, ge=3.0, le=120.0)
+    ai_max_retries: int = Field(default=2, ge=0, le=5)
+    ai_max_output_tokens: int = Field(default=1200, ge=256, le=4096)
+    ai_model_gemini: str = Field(default="gemini-3.8-flash")
+    ai_model_grok: str = Field(default="grok-4.7")
+    gemini_base_url: str = Field(default="https://generativelanguage.googleapis.com/v1beta")
+    xai_base_url: str = Field(default="https://api.x.ai/v1")
 
     @computed_field
     @property
@@ -170,6 +193,26 @@ class Settings(BaseSettings):
 
         if self.app_env == "production" and self.app_debug:
             raise ValueError("APP_DEBUG nao pode ser true em production.")
+
+        if self.storage_backend == "imagekit":
+            missing = []
+            if not (self.imagekit_private_key and self.imagekit_private_key.strip()):
+                missing.append("IMAGEKIT_PRIVATE_KEY")
+            if not (self.imagekit_public_key and self.imagekit_public_key.strip()):
+                missing.append("IMAGEKIT_PUBLIC_KEY")
+            if not (self.imagekit_url_endpoint and self.imagekit_url_endpoint.strip()):
+                missing.append("IMAGEKIT_URL_ENDPOINT")
+            if missing:
+                raise ValueError(
+                    "STORAGE_BACKEND='imagekit' exige configuracao de: " + ", ".join(missing)
+                )
+
+            endpoint = (self.imagekit_url_endpoint or "").strip()
+            parsed_endpoint = urlsplit(endpoint)
+            if parsed_endpoint.scheme not in ("http", "https") or not parsed_endpoint.netloc:
+                raise ValueError(
+                    "IMAGEKIT_URL_ENDPOINT deve ser uma URL valida iniciando com https:// ou http://."
+                )
 
         return self
 

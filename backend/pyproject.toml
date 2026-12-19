@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "folhalab-backend"
 version = "0.1.0"
 description = "Backend FastAPI da plataforma open source de inteligencia botanica FolhaLab."
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 license = "MIT"
 dependencies = [
     "fastapi>=0.115.0,<1.0.0",
@@ -22,6 +22,7 @@ dependencies = [
     "pyjwt>=2.10.0,<3.0.0",
     "httpx>=0.27.0,<1.0.0",
     "python-multipart>=0.0.20,<1.0.0",
+    "imagekitio>=5.0.0,<6.0.0",
 ]
 
 [project.optional-dependencies]

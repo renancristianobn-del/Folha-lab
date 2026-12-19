@@ -27,7 +27,7 @@ flowchart LR
     end
 
     Repo --> PG["PostgreSQL 16+\nLocal (Docker) / Remoto (Neon)"]
-    Img --> Storage["Storage de Arquivos\n(Local dev / Object Storage prod)"]
+    Img --> Storage["Storage de Imagens\n(Local dev / ImageKit privado prod)"]
     Bot --> PlantNet["Pl@ntNet API"]
     Bot --> GBIF["GBIF API"]
     Diag --> Gemini["Gemini (Provedor Principal)"]
@@ -81,6 +81,6 @@ Em vez de criar duas pastas de migrations (`backend/alembic/` e `database/migrat
 
 - **Fase 1 — Fundação (Concluída):** monorepositório, FastAPI, Next.js + TypeScript, PostgreSQL local/Docker + Neon via env, SQLAlchemy 2.0, Alembic, migration `0001_infra`, documentação base, `SQL_GUIDE.md` e testes iniciais.
 - **Fase 2 — PostgreSQL, Modelagem Relacional e Autenticação (Concluída):** conexão validada com Neon PostgreSQL 18.7, migrations `0002_core_schema` (8 entidades de domínio) e `0003_auth_sessions` (`user_sessions`), autenticação própria com Argon2id, cookies HttpOnly, rotação de refresh token, rate limiting de login, isolamento de dados por usuário, páginas `/cadastro`, `/login` e `/conta` no Next.js e suíte de testes unitários e de integração.
-- **Fase 3 — Processamento de Imagens e Identificação Botânica (Próxima):** validação e sanitização de uploads (Pillow), storage desacoplado, serviço isolado Pl@ntNet + enriquecimento taxonômico GBIF.
-- **Fase 4 — Diagnóstico Multimodal e Análise Ambiental:** camada independente de IA (Gemini principal + Grok fallback), respostas estruturadas Pydantic, logs em `ai_provider_logs`, análise de solo e ambiente.
-- **Fase 5 — Interface Completa e Hardening:** landing page institucional completa, dashboard autenticado, histórico, perfil, observabilidade e deploy (Vercel + backend Python + Neon).
+- **Fase 3 — Processamento de Imagens e Identificação Botânica (Concluída):** validação magic bytes + Pillow, remoção EXIF, `StorageBackend`, Pl@ntNet + GBIF e triagem visual em 4 partes.
+- **Fase 4 e 5 — Landing Page Editorial e Workspace Autenticado (Concluídas):** landing page em `/`, workspace `/dashboard` e `/conta` com sidebar, indicadores reais, upload drag-and-drop e histórico paginado.
+- **Fase 6 — Inteligência Multimodal, Fallback Grok e ImageKit (Concluída):** camada independente em `backend/app/services/ai/` (`AIProvider`, `GeminiProvider`, `GrokProvider`, `AIOrchestrator` com retries, backoff e fallback técnico estrito), `ImageKitStorage` (`backend/app/services/imagekit_storage.py`) sobre `StorageBackend` com arquivos privados (`is_private_file=True`) e URLs assinadas de curta duração via SDK oficial `imagekitio`, integração completa no pipeline e frontend, e documentação de produção Vercel + Render + Neon + ImageKit.

@@ -14,5 +14,7 @@ def configure_logging(level: str = "INFO") -> None:
         stream=sys.stdout,
         force=True,
     )
-    # Prevent noisy driver internals from leaking query parameter payloads
+    # Prevent noisy driver and HTTP client internals from leaking query strings or signed URLs
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)

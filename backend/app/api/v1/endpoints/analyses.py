@@ -1,5 +1,6 @@
 """Protected plant analyses endpoints: stats, secure upload, botanical ID, history, and media."""
 
+import contextlib
 import uuid
 from typing import Literal
 
@@ -31,6 +32,8 @@ from app.schemas.analysis import (
     PlantAnalysisResponse,
     PlantImageSummary,
 )
+from app.services.ai.orchestrator import AIOrchestrator
+from app.services.ai.schemas import AIAnalysisRequest
 from app.services.botanical.identification_service import BotanicalIdentificationService
 from app.services.diagnosis.visual_health_service import analyze_visual_health
 from app.services.image_processing.storage import (
@@ -71,6 +74,13 @@ def get_botanical_service(
     return BotanicalIdentificationService(settings)
 
 
+def get_ai_orchestrator(
+    settings: Settings = Depends(get_settings),
+) -> AIOrchestrator:
+    """Dependency returning the multimodal AI orchestrator (Gemini primary + Grok fallback)."""
+    return AIOrchestrator(settings)
+
+
 def _image_url(api_prefix: str, analysis_id: uuid.UUID, image_id: uuid.UUID) -> str:
     return f"{api_prefix}/analyses/{analysis_id}/images/{image_id}"
 
@@ -99,6 +109,33 @@ def _to_analysis_response(
         created_at=row.created_at,
         updated_at=row.updated_at,
     )
+
+
+def _build_diagnosis_notice(detail: analysis_repository.AnalysisDetailRecord) -> str | None:
+    if detail.diagnosis_used_fallback and detail.diagnosis_provider == "grok":
+        return (
+            "Diagnostico multimodal concluido via provedor alternativo (Grok/xAI) apos "
+            "indisponibilidade temporaria do provedor principal."
+        )
+    if detail.diagnosis_provider == "preliminary_visual":
+        if detail.diagnosis_error_category == "provider_unconfigured":
+            return (
+                "IA multimodal nao configurada neste ambiente; exibindo triagem visual "
+                "preliminar deterministica."
+            )
+        return (
+            "Provedores de IA multimodal temporariamente indisponiveis; exibindo triagem "
+            "visual preliminar."
+        )
+    if (
+        detail.health_diagnostic is not None
+        and detail.health_diagnostic.get("general_health") == "inconclusive"
+    ):
+        return (
+            "A analise visual multimodal considerou a imagem inconclusiva para avaliar a saude "
+            "foliar com seguranca."
+        )
+    return None
 
 
 def _to_detail_response(
@@ -160,6 +197,10 @@ def _to_detail_response(
         taxonomic_rank=detail.taxonomic_rank,
         identification_provider=detail.identification_provider,
         identification_notice=computed_notice,
+        diagnosis_provider=detail.diagnosis_provider,
+        diagnosis_model=detail.diagnosis_model,
+        diagnosis_used_fallback=detail.diagnosis_used_fallback,
+        diagnosis_notice=_build_diagnosis_notice(detail),
         images=images,
         alternatives=alternatives,
         health_diagnostic=health,
@@ -217,6 +258,7 @@ async def upload_and_analyze_plant(
     settings: Settings = Depends(get_settings),
     storage: StorageBackend = Depends(get_storage),
     botanical_service: BotanicalIdentificationService = Depends(get_botanical_service),
+    ai_orchestrator: AIOrchestrator = Depends(get_ai_orchestrator),
 ) -> PlantAnalysisDetailResponse:
     """Validate & normalize uploaded photo, store outside DB, identify species, and persist."""
     max_bytes = settings.max_upload_size_bytes
@@ -283,30 +325,83 @@ async def upload_and_analyze_plant(
             image_type=image_type,
         )
 
-        health_screening, env_screening = analyze_visual_health(
+        ai_request = AIAnalysisRequest(
             image_bytes=processed.content,
+            mime_type=processed.mime_type,  # type: ignore[arg-type]
             image_type=image_type,
+            scientific_name=identification.scientific_name,
+            common_name=identification.common_name,
+            family=identification.family,
+            identification_confidence=(
+                float(identification.confidence_score)
+                if identification.confidence_score is not None
+                else None
+            ),
         )
+        ai_result = ai_orchestrator.analyze(ai_request)
 
-        botanical_repository.upsert_health_diagnostic(
-            db,
-            analysis_id=analysis.id,
-            general_health=health_screening.general_health,
-            visible_symptoms=health_screening.visible_symptoms,
-            possible_diseases=health_screening.possible_diseases,
-            water_stress_indicators=health_screening.water_stress_indicators,
-            recommendations=health_screening.recommendations,
-            confidence_level=health_screening.confidence_level,
-        )
-        botanical_repository.upsert_environmental_assessment(
-            db,
-            analysis_id=analysis.id,
-            apparent_soil_characteristics=env_screening.apparent_soil_characteristics,
-            lighting_assessment=env_screening.lighting_assessment,
-            drainage_assessment=env_screening.drainage_assessment,
-            cultivation_recommendations=env_screening.cultivation_recommendations,
-            limitations=env_screening.limitations,
-        )
+        for exec_log in ai_result.logs:
+            botanical_repository.insert_ai_provider_log(
+                db,
+                analysis_id=analysis.id,
+                provider=exec_log.provider,
+                model=exec_log.model,
+                operation=exec_log.operation,
+                status=exec_log.status,
+                latency_ms=exec_log.latency_ms,
+                error_category=exec_log.error_category,
+            )
+
+        if ai_result.response is not None:
+            ai_resp = ai_result.response
+            soil_payload = dict(ai_resp.environment.apparent_soil_characteristics)
+            if ai_resp.environment.growth_space_note:
+                soil_payload["growth_space_note"] = ai_resp.environment.growth_space_note
+            soil_payload["unverifiable_factors"] = ai_resp.unverifiable_factors
+
+            botanical_repository.upsert_health_diagnostic(
+                db,
+                analysis_id=analysis.id,
+                general_health=ai_resp.general_health,
+                visible_symptoms=ai_resp.visual_observations,
+                possible_diseases=[item.model_dump() for item in ai_resp.hypotheses],
+                water_stress_indicators=ai_resp.water_stress_indicators.model_dump(),
+                recommendations=ai_resp.recommendations,
+                confidence_level=ai_resp.confidence_level,
+            )
+            botanical_repository.upsert_environmental_assessment(
+                db,
+                analysis_id=analysis.id,
+                apparent_soil_characteristics=soil_payload,
+                lighting_assessment=ai_resp.environment.lighting_assessment,
+                drainage_assessment=ai_resp.environment.drainage_assessment,
+                cultivation_recommendations=ai_resp.environment.cultivation_recommendations,
+                limitations=ai_resp.limitations,
+            )
+        else:
+            health_screening, env_screening = analyze_visual_health(
+                image_bytes=processed.content,
+                image_type=image_type,
+            )
+            botanical_repository.upsert_health_diagnostic(
+                db,
+                analysis_id=analysis.id,
+                general_health=health_screening.general_health,
+                visible_symptoms=health_screening.visible_symptoms,
+                possible_diseases=health_screening.possible_diseases,
+                water_stress_indicators=health_screening.water_stress_indicators,
+                recommendations=health_screening.recommendations,
+                confidence_level=health_screening.confidence_level,
+            )
+            botanical_repository.upsert_environmental_assessment(
+                db,
+                analysis_id=analysis.id,
+                apparent_soil_characteristics=env_screening.apparent_soil_characteristics,
+                lighting_assessment=env_screening.lighting_assessment,
+                drainage_assessment=env_screening.drainage_assessment,
+                cultivation_recommendations=env_screening.cultivation_recommendations,
+                limitations=env_screening.limitations,
+            )
 
         analysis_repository.update_analysis_result(
             db,
@@ -319,7 +414,8 @@ async def upload_and_analyze_plant(
         db.commit()
     except Exception:
         db.rollback()
-        storage.delete(storage_key)
+        with contextlib.suppress(StorageError):
+            storage.delete(stored.storage_path)
         raise
 
     detail = analysis_repository.get_analysis_detail_for_user(
@@ -414,6 +510,11 @@ def get_my_analysis_image(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Arquivo de imagem indisponivel no storage atual.",
+        ) from exc
+    except StorageError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Nao foi possivel recuperar a imagem no servico de armazenamento.",
         ) from exc
 
     return Response(

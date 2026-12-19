@@ -40,6 +40,10 @@ class AnalysisDetailRecord:
     identification_provider: str | None
     health_diagnostic: dict[str, Any] | None
     environmental_assessment: dict[str, Any] | None
+    diagnosis_provider: str | None = None
+    diagnosis_model: str | None = None
+    diagnosis_used_fallback: bool = False
+    diagnosis_error_category: str | None = None
 
 
 @dataclass(frozen=True)
@@ -187,6 +191,19 @@ SQL_GET_IMAGES_FOR_ANALYSIS = text(
     FROM plant_images
     WHERE analysis_id = :analysis_id
     ORDER BY created_at ASC
+    """
+)
+
+SQL_GET_LATEST_MULTIMODAL_LOG = text(
+    """
+    SELECT provider, model, status, error_category
+    FROM ai_provider_logs
+    WHERE analysis_id = :analysis_id
+      AND operation = 'multimodal_diagnosis'
+    ORDER BY
+        CASE WHEN status IN ('success', 'fallback_success') THEN 0 ELSE 1 END ASC,
+        created_at DESC
+    LIMIT 1
     """
 )
 
@@ -344,6 +361,26 @@ def get_analysis_detail_for_user(
         .mappings()
         .first()
     )
+    ai_log_row = (
+        session.execute(SQL_GET_LATEST_MULTIMODAL_LOG, {"analysis_id": analysis_id})
+        .mappings()
+        .first()
+    )
+
+    diagnosis_provider: str | None = None
+    diagnosis_model: str | None = None
+    diagnosis_used_fallback = False
+    diagnosis_error_category: str | None = None
+    if ai_log_row is not None:
+        if ai_log_row["status"] in ("success", "fallback_success"):
+            diagnosis_provider = str(ai_log_row["provider"])
+            diagnosis_model = ai_log_row["model"]
+            diagnosis_used_fallback = ai_log_row["status"] == "fallback_success"
+        else:
+            diagnosis_provider = "preliminary_visual"
+            diagnosis_error_category = ai_log_row["error_category"]
+    elif health_row is not None:
+        diagnosis_provider = "preliminary_visual"
 
     return AnalysisDetailRecord(
         summary=_row_to_summary(base_row),
@@ -354,6 +391,10 @@ def get_analysis_detail_for_user(
         identification_provider=ident_row["provider"] if ident_row else None,
         health_diagnostic=dict(health_row) if health_row else None,
         environmental_assessment=dict(env_row) if env_row else None,
+        diagnosis_provider=diagnosis_provider,
+        diagnosis_model=diagnosis_model,
+        diagnosis_used_fallback=diagnosis_used_fallback,
+        diagnosis_error_category=diagnosis_error_category,
     )
 
 

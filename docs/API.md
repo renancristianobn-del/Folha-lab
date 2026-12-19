@@ -54,15 +54,15 @@ Não há infraestrutura SMTP/e-mail configurada na Fase 2; portanto, nenhum endp
 | Método | Rota | Acesso | Status | Descrição |
 | --- | --- | --- | --- | --- |
 | `GET` | `/api/v1/analyses/stats` | Autenticado | `200`, `401` | Retorna indicadores reais agregados em SQL para a conta autenticada (`total_analyses`, `identified_species_count`, `recent_analyses_7d`, `conclusive_analyses_count`). |
-| `POST` | `/api/v1/analyses/upload` | Autenticado + CSRF | `201`, `401`, `403`, `413`, `422` | Recebe fotografia (`multipart/form-data`: `file` + `image_type`), valida tamanho, magic bytes e decodificação Pillow, remove metadados EXIF, grava no storage desacoplado, executa Pl@ntNet + GBIF + triagem visual estruturada e persiste em PostgreSQL. |
+| `POST` | `/api/v1/analyses/upload` | Autenticado + CSRF | `201`, `401`, `403`, `413`, `422` | Recebe fotografia (`multipart/form-data`: `file` + `image_type`), valida magic bytes e Pillow, remove EXIF, salva no storage desacoplado (`local` ou `imagekit` como arquivo privado), executa Pl@ntNet + GBIF + IA multimodal (`AIOrchestrator`: Gemini principal com fallback técnico Grok/xAI), registra telemetria em `ai_provider_logs` e retorna relatório completo (`diagnosis_provider`, `diagnosis_model`, `diagnosis_used_fallback`, `diagnosis_notice`). |
 | `POST` | `/api/v1/analyses` | Autenticado + CSRF | `201`, `401`, `403` | Cria registro inicial de `plant_analyses` (`status = 'pending'`) vinculado exclusivamente ao usuário autenticado. |
 | `GET` | `/api/v1/analyses` | Autenticado | `200`, `401` | Lista análises paginadas (`limit`, `offset`) pertencentes apenas ao usuário autenticado com miniatura, espécie, família e total. |
 | `GET` | `/api/v1/analyses/{analysis_id}` | Autenticado | `200`, `401`, `404` | Retorna relatório completo (imagens, espécie, alternativas, observações visuais, hipóteses, recomendações e limitações) apenas se pertencer ao usuário autenticado. |
-| `GET` | `/api/v1/analyses/{analysis_id}/images/{image_id}` | Autenticado | `200`, `401`, `404` | Entrega binário da fotografia normalizada validando estritamente que a análise pertence ao usuário autenticado. |
+| `GET` | `/api/v1/analyses/{analysis_id}/images/{image_id}` | Autenticado | `200`, `401`, `404`, `502` | Entrega binário da fotografia normalizada (`Cache-Control: private, max-age=300`) validando estritamente que a análise pertence ao usuário autenticado; quando `STORAGE_BACKEND=imagekit`, busca o arquivo privado internamente via URL assinada de curta duração sem expor chaves ou URLs permanentes. |
 
 ---
 
 ## 5. Próximos Endpoints (Evolução Futura)
 
-- **Diagnóstico Multimodal com IA:** integração Gemini (principal) + Grok (fallback) enriquecendo `health_diagnostics` e `environmental_assessments`.
-- **Storage S3 / R2:** provedor permanente plugável sobre `StorageBackend`.
+- **Recuperação de senha:** fluxo seguro com tokens temporários de uso único após integração SMTP.
+- **Rate limiting distribuído:** backend compartilhado (Redis/PostgreSQL) para múltiplas réplicas de API.

@@ -17,7 +17,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.api.v1.endpoints.analyses import get_botanical_service, get_storage
+from app.api.v1.endpoints.analyses import (
+    get_ai_orchestrator,
+    get_botanical_service,
+    get_storage,
+)
 from app.api.v1.endpoints.auth import get_login_rate_limiter
 from app.core.config import Settings, get_settings
 from app.core.database import build_engine, check_database_health, get_db_session
@@ -26,6 +30,9 @@ from app.core.security import ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME
 from app.integrations.gbif.client import TaxonomicEnrichmentResult
 from app.integrations.plantnet.client import BotanicalCandidate, IdentificationProviderResult
 from app.main import create_app
+from app.services.ai.errors import AIProviderError
+from app.services.ai.orchestrator import AIOrchestrator
+from app.services.ai.schemas import AIResponseSchema, AIUsageMetadata
 from app.services.botanical.identification_service import BotanicalIdentificationService
 from app.services.image_processing.storage import LocalFileStorage
 
@@ -537,11 +544,74 @@ def test_upload_botanical_identification_stats_and_image_isolation(
         taxonomic_provider=_StubGBIFProvider(),
     )
 
+    stub_ai_response = AIResponseSchema.model_validate(
+        {
+            "is_inconclusive": False,
+            "general_health": "healthy",
+            "confidence_level": "medium",
+            "visual_observations": ["Folhagem verde uniforme sem manchas extensas visiveis."],
+            "hypotheses": [],
+            "water_stress_indicators": {
+                "assessment": "no_obvious_visual_sign",
+                "visual_note": "Sem sinais visuais de murcha; confirmar umidade no substrato.",
+            },
+            "recommendations": ["Manter luz indireta e verificar o substrato antes de regar."],
+            "environment": {
+                "lighting_assessment": "Iluminacao indireta moderada aparente",
+                "drainage_assessment": "Nao verificavel apenas pela fotografia",
+                "apparent_soil_characteristics": {"surface_texture": "nao visivel"},
+                "growth_space_note": "Espaco adequado aparente.",
+                "cultivation_recommendations": ["Garantir boa drenagem no recipiente."],
+            },
+            "limitations": (
+                "Avaliacao puramente visual; nao mede pH, umidade real ou nutrientes do solo."
+            ),
+            "unverifiable_factors": ["pH do solo", "umidade real do substrato"],
+        }
+    )
+
+    class _TimeoutGemini:
+        provider_name = "gemini"
+        model_name = "gemini-3.8-flash"
+        is_configured = True
+
+        def analyze(self, request):
+            raise AIProviderError(
+                "Simulated timeout",
+                provider="gemini",
+                model="gemini-3.8-flash",
+                error_category="timeout",
+                status_for_log="timeout",
+                retryable=False,
+                fallback_eligible=True,
+                latency_ms=100,
+            )
+
+    class _HealthyGrok:
+        provider_name = "grok"
+        model_name = "grok-4.7"
+        is_configured = True
+
+        def analyze(self, request):
+            return stub_ai_response, AIUsageMetadata(
+                provider="grok",
+                model="grok-4.7",
+                latency_ms=150,
+            )
+
+    stub_orchestrator = AIOrchestrator(
+        settings,
+        primary_provider=_TimeoutGemini(),
+        fallback_provider=_HealthyGrok(),
+        sleep_fn=lambda _: None,
+    )
+
     app = create_app(settings=settings)
     app.dependency_overrides[get_db_session] = lambda: db_session
     app.dependency_overrides[get_login_rate_limiter] = lambda: LoginRateLimiter()
     app.dependency_overrides[get_storage] = lambda: storage
     app.dependency_overrides[get_botanical_service] = lambda: stub_service
+    app.dependency_overrides[get_ai_orchestrator] = lambda: stub_orchestrator
 
     email_a = f"upload-a-{uuid.uuid4().hex[:8]}@example.com"
     email_b = f"upload-b-{uuid.uuid4().hex[:8]}@example.com"
@@ -587,6 +657,29 @@ def test_upload_botanical_identification_stats_and_image_isolation(
         assert len(detail["images"]) == 1
         assert detail["health_diagnostic"]["general_health"] == "healthy"
         assert "pH" in detail["environmental_assessment"]["limitations"]
+        assert detail["diagnosis_provider"] == "grok"
+        assert detail["diagnosis_used_fallback"] is True
+
+        # Verify ai_provider_logs persisted both Gemini timeout and Grok fallback_success
+        ai_logs = (
+            db_session.execute(
+                text(
+                    """
+                    SELECT provider, status
+                    FROM ai_provider_logs
+                    WHERE analysis_id = :aid AND operation = 'multimodal_diagnosis'
+                    ORDER BY created_at ASC
+                    """
+                ),
+                {"aid": detail["id"]},
+            )
+            .mappings()
+            .all()
+        )
+        assert {(row["provider"], row["status"]) for row in ai_logs} == {
+            ("gemini", "timeout"),
+            ("grok", "fallback_success"),
+        }
 
         # Real stats endpoint reflects exact counts for User A and 0 for User B
         stats_a = client_a.get("/api/v1/analyses/stats").json()

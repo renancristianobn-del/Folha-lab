@@ -6,16 +6,14 @@ Plataforma gratuita e open source de inteligência botânica que combina visão 
 
 > **Aviso científico:** O FolhaLab produz análises visuais e hipóteses baseadas em fotografias. Estimativas visuais não substituem medições laboratoriais ou agronômicas confirmadas (como pH, umidade exata ou análise química do solo).
 
-## Estado Atual — Fases 1 a 5 (Fundação, PostgreSQL, Auth, Pipeline Botânico, Landing Page e Workspace)
+## Estado Atual — Fases 1 a 6 (Pronto para Produção: Vercel + Render + Neon + ImageKit)
 
 O repositório inclui:
 
 - **PostgreSQL & SQL:** conexão validada com **Neon PostgreSQL** (`sslmode=require`) e suporte a Docker local; 9 tabelas versionadas via Alembic (`0001_infra`, `0002_core_schema`, `0003_auth_sessions`), guia SQL com planos reais `EXPLAIN (ANALYZE, BUFFERS)` e consultas prontas para DBeaver.
 - **Autenticação Própria:** Argon2id, cookies `HttpOnly`, proteção CSRF (`Origin`/`Sec-Fetch-Site` + `X-Requested-With`), rotação de refresh token, sessões revogáveis, proteção contra força bruta (`429`) e isolamento estrito por usuário.
-- **Pipeline de Imagens e Botânica:** upload seguro com validação de magic bytes + Pillow, remoção de metadados EXIF, storage desacoplado (`StorageBackend`), integração modular **Pl@ntNet + GBIF**, logs operacionais em `ai_provider_logs` e triagem visual estruturada em 4 partes (observação, hipótese, recomendação e limitações fotográficas).
-- **Produto Web (Next.js 15 + Tailwind + Lucide):** landing page pública editorial em `/`, cadastro `/cadastro`, login `/login` e workspace autenticado com sidebar, indicadores reais, upload drag-and-drop, visualização de resultados e histórico paginado em `/dashboard` (e `/conta`).
-
-Integrações multimodais com Gemini/Grok e armazenamento S3/R2 permanente são a próxima evolução prevista.
+- **Pipeline de Imagens, Botânica e IA Multimodal:** upload seguro (magic bytes + Pillow + remoção de EXIF), storage desacoplado (`LocalFileStorage` para dev/testes e `ImageKitStorage` privado com SDK oficial `imagekitio` para produção), identificação **Pl@ntNet + GBIF**, camada multimodal independente **Gemini (`GEMINI_API_KEY`) + fallback técnico Grok/xAI (`XAI_API_KEY`)** com contratos Pydantic estritos em 4 partes e telemetria segura em `ai_provider_logs`.
+- **Produto Web (Next.js 15 + Tailwind + Lucide):** landing page pública editorial em `/`, cadastro `/cadastro`, login `/login` e workspace autenticado com sidebar, indicadores reais, upload drag-and-drop, visualização de resultados multimodais (com estados de loading, fallback e inconclusivo) e histórico paginado em `/dashboard` (e `/conta`).
 
 ## Stack Tecnológica
 

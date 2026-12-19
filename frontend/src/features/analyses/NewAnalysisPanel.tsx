@@ -260,13 +260,24 @@ export function NewAnalysisPanel({ onAnalysisCreated }: NewAnalysisPanelProps) {
             {isUploading ? (
               <>
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                Processando análise...
+                Analisando imagem e saúde visual...
               </>
             ) : (
               "Analisar fotografia"
             )}
           </button>
         </div>
+
+        {isUploading && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-leaf-500/30 bg-leaf-100/50 px-4 py-3 text-xs text-forest-900"
+          >
+            Validando fotografia, removendo EXIF, consultando taxonomia botânica e executando
+            análise visual multimodal. Isso pode levar alguns segundos.
+          </div>
+        )}
 
         {(validationError || uploadError) && (
           <div

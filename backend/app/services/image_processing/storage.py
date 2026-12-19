@@ -1,8 +1,8 @@
 """Decoupled object/file storage abstraction for plant photography.
 
 PostgreSQL persists only metadata and `storage_path` references in `plant_images`.
-Binary image files live in this storage layer, allowing seamless migration from
-local filesystem storage (development) to S3-compatible object storage (production).
+Binary image files live in this storage layer, allowing seamless switching between
+local filesystem storage (development/tests) and ImageKit private storage (production).
 """
 
 from dataclasses import dataclass
@@ -94,4 +94,8 @@ def get_storage_backend(settings: Settings) -> StorageBackend:
     """Resolve the active storage backend from application settings."""
     if settings.storage_backend == "local":
         return LocalFileStorage(settings.resolved_storage_path)
+    if settings.storage_backend == "imagekit":
+        from app.services.imagekit_storage import ImageKitStorage
+
+        return ImageKitStorage(settings)
     raise StorageError(f"Storage backend nao suportado: {settings.storage_backend}")

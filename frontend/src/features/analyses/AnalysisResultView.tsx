@@ -4,20 +4,35 @@ import {
   AlertCircle,
   CheckCircle2,
   ClipboardCheck,
+  Cpu,
   Eye,
   HelpCircle,
+  RefreshCw,
   ShieldAlert,
   Sprout,
+  Sun,
 } from "lucide-react";
 import { resolveApiMediaUrl } from "@/services/analyses";
 import type { PlantAnalysisDetail } from "@/types/analysis";
 
 const HEALTH_LABELS: Record<string, string> = {
   healthy: "Sem sinais visuais acentuados de estresse",
-  mild_stress: "Sinais visuais leves (triagem preliminar)",
-  moderate_stress: "Sinais visuais moderados (triagem preliminar)",
-  severe_stress: "Sinais visuais acentuados (triagem preliminar)",
-  inconclusive: "Triagem visual foliar inconclusiva",
+  mild_stress: "Sinais visuais leves observados",
+  moderate_stress: "Sinais visuais moderados observados",
+  severe_stress: "Sinais visuais acentuados observados",
+  inconclusive: "Avaliação visual foliar inconclusiva",
+};
+
+const CONFIDENCE_LABELS: Record<string, string> = {
+  low: "Confiança baixa",
+  medium: "Confiança moderada",
+  high: "Confiança alta",
+};
+
+const PROVIDER_LABELS: Record<string, string> = {
+  gemini: "IA Multimodal · Gemini",
+  grok: "IA Multimodal · Grok (xAI)",
+  preliminary_visual: "Triagem visual preliminar",
 };
 
 function formatConfidence(score: string | number | null): string | null {
@@ -35,6 +50,11 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
   const confidenceText = formatConfidence(analysis.confidence_score);
   const primaryImage = analysis.images[0] ?? null;
   const imageSrc = resolveApiMediaUrl(primaryImage?.image_url ?? analysis.thumbnail_url);
+  const providerLabel = analysis.diagnosis_provider
+    ? PROVIDER_LABELS[analysis.diagnosis_provider] ?? analysis.diagnosis_provider
+    : null;
+  const soil = analysis.environmental_assessment?.apparent_soil_characteristics;
+  const unverifiable = soil?.unverifiable_factors ?? [];
 
   return (
     <div className="space-y-6 rounded-2xl border border-graphite-200 bg-white p-6 shadow-sm">
@@ -66,6 +86,12 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
               Sem confirmação de espécie
             </span>
           )}
+          {providerLabel && (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-forest-800/20 bg-white px-3 py-1 font-medium text-forest-900">
+              <Cpu className="h-3.5 w-3.5 text-leaf-600" aria-hidden="true" />
+              {providerLabel}
+            </span>
+          )}
         </div>
       </div>
 
@@ -73,6 +99,29 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
         <div className="flex items-start gap-2.5 rounded-xl border border-forest-800/15 bg-leaf-100/40 px-4 py-3 text-sm text-forest-950">
           <Sprout className="mt-0.5 h-4 w-4 shrink-0 text-forest-800" aria-hidden="true" />
           <span>{analysis.identification_notice}</span>
+        </div>
+      )}
+
+      {analysis.diagnosis_used_fallback && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-950"
+        >
+          <RefreshCw className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+          <span>
+            {analysis.diagnosis_notice ??
+              "Análise concluída via provedor alternativo (Grok/xAI) após indisponibilidade temporária do provedor principal."}
+          </span>
+        </div>
+      )}
+
+      {!analysis.diagnosis_used_fallback && analysis.diagnosis_notice && (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-xl border border-graphite-200 bg-graphite-50 px-4 py-3 text-xs text-graphite-700"
+        >
+          <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-graphite-500" aria-hidden="true" />
+          <span>{analysis.diagnosis_notice}</span>
         </div>
       )}
 
@@ -91,7 +140,7 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
 
           <div className="rounded-2xl border border-graphite-200 p-4 text-sm">
             <p className="text-xs font-semibold uppercase tracking-wide text-graphite-500">
-              Alternativas identificadas
+              Alternativas botânicas
             </p>
             {analysis.alternatives.length === 0 ? (
               <p className="mt-2 text-xs text-graphite-500">
@@ -118,13 +167,52 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
               </ul>
             )}
           </div>
+
+          {analysis.environmental_assessment && (
+            <section className="rounded-2xl border border-graphite-200 p-4">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-forest-900">
+                <Sun className="h-4 w-4 text-leaf-600" aria-hidden="true" />
+                Ambiente de cultivo aparente
+              </div>
+              <dl className="mt-2.5 space-y-2 text-xs text-graphite-700">
+                <div>
+                  <dt className="font-semibold text-forest-950">Iluminação</dt>
+                  <dd>{analysis.environmental_assessment.lighting_assessment}</dd>
+                </div>
+                <div>
+                  <dt className="font-semibold text-forest-950">Drenagem (hipótese)</dt>
+                  <dd>{analysis.environmental_assessment.drainage_assessment}</dd>
+                </div>
+                {soil?.surface_texture && (
+                  <div>
+                    <dt className="font-semibold text-forest-950">Textura aparente do solo</dt>
+                    <dd>{soil.surface_texture}</dd>
+                  </div>
+                )}
+                {soil?.growth_space_note && (
+                  <div>
+                    <dt className="font-semibold text-forest-950">Espaço disponível</dt>
+                    <dd>{soil.growth_space_note}</dd>
+                  </div>
+                )}
+              </dl>
+            </section>
+          )}
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2 lg:col-span-8">
           <section className="rounded-2xl border border-graphite-200 p-4">
-            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-forest-900">
-              <Eye className="h-4 w-4 text-leaf-600" aria-hidden="true" />
-              1. Observações visuais
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-forest-900">
+                <Eye className="h-4 w-4 text-leaf-600" aria-hidden="true" />
+                1. Observações visuais
+              </div>
+              {analysis.health_diagnostic && (
+                <span className="rounded-full bg-graphite-50 px-2 py-0.5 text-[10px] font-medium text-graphite-600">
+                  {CONFIDENCE_LABELS[analysis.health_diagnostic.confidence_level] ??
+                    analysis.health_diagnostic.confidence_level}
+                </span>
+              )}
             </div>
             {analysis.health_diagnostic ? (
               <div className="mt-2.5 space-y-2 text-sm text-graphite-700">
@@ -148,7 +236,7 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
           <section className="rounded-2xl border border-graphite-200 p-4">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-forest-900">
               <HelpCircle className="h-4 w-4 text-leaf-600" aria-hidden="true" />
-              2. Hipóteses e possíveis sinais
+              2. Hipóteses e sinais aparentes
             </div>
             {analysis.health_diagnostic ? (
               <div className="mt-2.5 space-y-2 text-xs leading-relaxed text-graphite-700">
@@ -159,9 +247,7 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
                     ))}
                   </ul>
                 ) : (
-                  <p>
-                    Nenhuma hipótese patológica específica destacada nesta triagem preliminar.
-                  </p>
+                  <p>Nenhuma hipótese patológica específica destacada nesta análise.</p>
                 )}
                 {analysis.health_diagnostic.water_stress_indicators.visual_note && (
                   <p className="rounded-lg bg-graphite-50 p-2.5 text-graphite-700">
@@ -177,7 +263,7 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
           <section className="rounded-2xl border border-graphite-200 p-4">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-forest-900">
               <ClipboardCheck className="h-4 w-4 text-leaf-600" aria-hidden="true" />
-              3. Recomendações de inspeção
+              3. Recomendações de manejo
             </div>
             {analysis.health_diagnostic && analysis.health_diagnostic.recommendations.length > 0 ? (
               <ul className="mt-2.5 space-y-1.5 text-xs leading-relaxed text-graphite-700">
@@ -199,19 +285,22 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
           <section className="rounded-2xl border border-amber-200/80 bg-amber-50/40 p-4">
             <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-amber-950">
               <ShieldAlert className="h-4 w-4 text-amber-700" aria-hidden="true" />
-              4. Limitações da análise
+              4. Limitações e incertezas
             </div>
             <p className="mt-2.5 text-xs leading-relaxed text-graphite-800">
               {analysis.environmental_assessment?.limitations ??
                 "Fotografias não permitem medir pH, umidade real ou composição química do solo. Confirme sempre fisicamente o substrato."}
             </p>
-            {analysis.environmental_assessment && (
-              <div className="mt-3 space-y-1 border-t border-amber-200/70 pt-2.5 text-[11px] text-graphite-700">
-                <p className="flex items-center gap-1.5">
-                  <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
-                  <span>Iluminação: {analysis.environmental_assessment.lighting_assessment}</span>
+            {unverifiable.length > 0 && (
+              <div className="mt-3 border-t border-amber-200/70 pt-2.5">
+                <p className="text-[11px] font-semibold text-amber-950">
+                  Não verificável pela fotografia:
                 </p>
-                <p>Drenagem: {analysis.environmental_assessment.drainage_assessment}</p>
+                <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px] text-graphite-700">
+                  {unverifiable.map((factor) => (
+                    <li key={factor}>{factor}</li>
+                  ))}
+                </ul>
               </div>
             )}
           </section>

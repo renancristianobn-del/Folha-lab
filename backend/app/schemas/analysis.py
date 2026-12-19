@@ -76,6 +76,10 @@ class PlantAnalysisDetailResponse(PlantAnalysisResponse):
     taxonomic_rank: str | None = None
     identification_provider: str | None = None
     identification_notice: str | None = None
+    diagnosis_provider: str | None = None
+    diagnosis_model: str | None = None
+    diagnosis_used_fallback: bool = False
+    diagnosis_notice: str | None = None
     images: list[PlantImageSummary] = Field(default_factory=list)
     alternatives: list[BotanicalAlternativeItem] = Field(default_factory=list)
     health_diagnostic: HealthDiagnosticPayload | None = None
