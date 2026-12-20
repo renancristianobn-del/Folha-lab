@@ -167,7 +167,7 @@ def test_gemini_sends_thinking_budget_and_retries_without_it_on_400() -> None:
         result, usage = GeminiProvider(settings, http_client=mock_http).analyze(req)
 
     assert len(calls) == 2
-    assert calls[0]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+    assert calls[0]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
     assert "thinkingConfig" not in calls[1]["generationConfig"]
     assert result.morphological_profile.morphological_species_compatibility == "compatible"
     assert usage.provider == "gemini"
@@ -210,7 +210,8 @@ def test_grok_retries_minimal_payload_on_400_unsupported_param_and_redacts_secre
     assert "max_completion_tokens" in calls[0]
     assert "max_tokens" not in calls[0]
     assert "response_format" not in calls[1]
-    assert "max_completion_tokens" in calls[1]
+    assert "temperature" not in calls[1]
+    assert "max_completion_tokens" not in calls[1]
     assert result.general_health == "healthy"
     assert usage.provider == "grok"
 

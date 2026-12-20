@@ -8,6 +8,7 @@ strictly against `AIResponseSchema`.
 
 import base64
 import logging
+import re
 import time
 from typing import Literal
 
@@ -43,6 +44,7 @@ class GeminiProvider:
         self._timeout = settings.ai_gemini_timeout_seconds
         self._max_output_tokens = settings.ai_max_output_tokens
         self._thinking_budget = settings.ai_gemini_thinking_budget
+        self._thinking_level = settings.ai_gemini_thinking_level
         self._vision_max_dim = settings.ai_vision_max_dimension_px
         self._http_client = http_client
 
@@ -62,6 +64,12 @@ class GeminiProvider:
     def is_configured(self) -> bool:
         return bool(self._api_key)
 
+    @property
+    def is_gemini3_family(self) -> bool:
+        """Gemini 3+ models use `thinkingLevel` and are tuned for default temperature 1.0."""
+        match = re.match(r"^gemini-(\d+)", self._model.lower())
+        return bool(match and int(match.group(1)) >= 3)
+
     def _build_payload(
         self,
         user_parts: list[dict[str, object]],
@@ -69,12 +77,18 @@ class GeminiProvider:
         include_thinking_config: bool,
     ) -> dict[str, object]:
         gen_config: dict[str, object] = {
-            "temperature": 0.2,
             "maxOutputTokens": self._max_output_tokens,
             "responseMimeType": "application/json",
         }
-        if include_thinking_config and self._thinking_budget >= 0:
-            gen_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
+        if self.is_gemini3_family:
+            # Gemini 3: low temperatures can cause looping/very long generations (timeouts);
+            # keep provider default temperature and bound reasoning via thinkingLevel.
+            if include_thinking_config:
+                gen_config["thinkingConfig"] = {"thinkingLevel": self._thinking_level}
+        else:
+            gen_config["temperature"] = 0.2
+            if include_thinking_config and self._thinking_budget >= 0:
+                gen_config["thinkingConfig"] = {"thinkingBudget": self._thinking_budget}
 
         return {
             "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTIONS}]},
@@ -164,7 +178,7 @@ class GeminiProvider:
             "Content-Type": "application/json",
             "x-goog-api-key": self._api_key,
         }
-        use_thinking = self._thinking_budget >= 0
+        use_thinking = self.is_gemini3_family or self._thinking_budget >= 0
         payload = self._build_payload(user_parts, include_thinking_config=use_thinking)
 
         started = time.perf_counter()
@@ -176,11 +190,20 @@ class GeminiProvider:
             timeout_seconds=effective_timeout,
         )
 
-        # If a custom Gemini model rejects thinkingConfig with HTTP 400, retry once without it
+        # If a model explicitly rejects thinkingConfig with HTTP 400, retry once without it
         if response.status_code == 400 and use_thinking:
             err_detail = self._extract_error_detail(response)
             lowered = err_detail.lower()
-            if any(k in lowered for k in ("thinkingconfig", "thinkingbudget", "unknown name")):
+            if any(
+                k in lowered
+                for k in (
+                    "thinkingconfig",
+                    "thinkingbudget",
+                    "thinkinglevel",
+                    "thinking",
+                    "unknown name",
+                )
+            ):
                 logger.warning(
                     "Gemini model=%s rejected thinkingConfig; retrying once without it",
                     self._model,
@@ -444,15 +467,46 @@ class GeminiProvider:
     def _extract_text(self, body: dict, elapsed: int) -> str:
         candidates = body.get("candidates") or []
         if not candidates:
+            block_reason = (body.get("promptFeedback") or {}).get("blockReason")
             raise AIProviderError(
                 "Gemini nao retornou candidatos de resposta.",
                 provider=self.provider_name,
                 model=self._model,
-                error_category="empty_response",
+                error_category="blocked_prompt" if block_reason else "empty_response",
                 status_for_log="error",
                 retryable=False,
                 fallback_eligible=True,
                 latency_ms=elapsed,
+                http_status=200,
+                diagnostic_detail=f"block_reason={block_reason}" if block_reason else None,
+            )
+        finish_reason = str(candidates[0].get("finishReason") or "").upper()
+        if finish_reason == "MAX_TOKENS":
+            # JSON truncated by maxOutputTokens (thinking tokens may consume part of the budget)
+            raise AIProviderError(
+                "Resposta do Gemini truncada por limite de tokens de saida.",
+                provider=self.provider_name,
+                model=self._model,
+                error_category="truncated_response",
+                status_for_log="error",
+                retryable=False,
+                fallback_eligible=True,
+                latency_ms=elapsed,
+                http_status=200,
+                diagnostic_detail=f"finish_reason=MAX_TOKENS max_output={self._max_output_tokens}",
+            )
+        if finish_reason in {"SAFETY", "PROHIBITED_CONTENT", "RECITATION", "BLOCKLIST", "SPII"}:
+            raise AIProviderError(
+                "Resposta do Gemini bloqueada por politica do provedor.",
+                provider=self.provider_name,
+                model=self._model,
+                error_category="blocked_response",
+                status_for_log="error",
+                retryable=False,
+                fallback_eligible=True,
+                latency_ms=elapsed,
+                http_status=200,
+                diagnostic_detail=f"finish_reason={finish_reason}",
             )
         parts = ((candidates[0].get("content") or {}).get("parts")) or []
         # Skip internal thought parts when present; keep final textual JSON output

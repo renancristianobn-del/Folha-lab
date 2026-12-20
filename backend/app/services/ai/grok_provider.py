@@ -166,10 +166,15 @@ class GrokProvider:
             timeout_seconds=effective_timeout,
         )
 
-        # Safe compatibility retry: ONLY when xAI explicitly reports an unsupported optional
-        # parameter (never blind retry on generic 400 validation, model, or image errors).
+        # Compatibility retry (single, diagnostic-driven — never a blind repeat):
+        # when xAI reports an argument/parameter problem that is NOT about the model or the image,
+        # resend ONCE a strictly minimal payload (model + messages only), dropping every optional
+        # control (`temperature`, `response_format`, `max_completion_tokens`). JSON output remains
+        # enforced by the system instructions and strict Pydantic validation.
+        first_400_detail: str | None = None
         if response.status_code == 400:
             err_detail = self._extract_error_detail(response)
+            first_400_detail = err_detail
             lowered = err_detail.lower()
             is_model_or_image_err = any(
                 k in lowered
@@ -179,9 +184,13 @@ class GrokProvider:
                 k in lowered
                 for k in (
                     "not supported",
+                    "not support",
                     "unsupported",
                     "unknown field",
                     "invalid argument",
+                    "argument",
+                    "parameter",
+                    "param=",
                     "response_format",
                     "temperature",
                     "max_completion_tokens",
@@ -189,7 +198,6 @@ class GrokProvider:
                 )
             )
             if is_param_err and not is_model_or_image_err:
-                drop_max_tokens = "max_completion_tokens" in lowered
                 logger.warning(
                     "Grok HTTP 400 parameter mismatch model=%s detail=%s; retrying minimal payload",
                     self._model,
@@ -198,7 +206,7 @@ class GrokProvider:
                 minimal_payload = self._build_payload(
                     user_content,
                     include_optional_controls=False,
-                    include_max_completion_tokens=not drop_max_tokens,
+                    include_max_completion_tokens=False,
                 )
                 response = self._post(
                     endpoint,
@@ -209,7 +217,18 @@ class GrokProvider:
                 )
 
         elapsed = int((time.perf_counter() - started) * 1000)
-        self._raise_for_http_status(response, elapsed)
+        try:
+            self._raise_for_http_status(response, elapsed)
+        except AIProviderError as exc:
+            if first_400_detail and exc.http_status == 400:
+                combined = f"first={first_400_detail} | minimal={exc.diagnostic_detail or ''}"
+                exc.diagnostic_detail = sanitize_provider_error(combined, max_len=480)
+                logger.warning(
+                    "Grok HTTP 400 persisted after minimal payload model=%s detail=%s",
+                    self._model,
+                    exc.diagnostic_detail,
+                )
+            raise
 
         try:
             body = response.json()

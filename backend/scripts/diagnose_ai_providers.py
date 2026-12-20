@@ -17,11 +17,13 @@ import uuid
 from io import BytesIO
 from pathlib import Path
 
+import httpx
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.core.config import get_settings
+from app.services.ai.base import sanitize_provider_error
 from app.services.ai.errors import AIProviderError
 from app.services.ai.gemini_provider import GeminiProvider
 from app.services.ai.grok_provider import GrokProvider
@@ -93,6 +95,87 @@ def _run_provider_probe(name: str, provider, request: AIAnalysisRequest) -> dict
         }
 
 
+def _probe_model_catalogs(settings) -> dict[str, object]:
+    """Read-only check of configured model availability & image modality (zero secrets logged)."""
+    catalog: dict[str, object] = {}
+
+    if settings.gemini_api_key:
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.get(
+                    f"{settings.gemini_base_url.rstrip('/')}/models",
+                    headers={"x-goog-api-key": settings.gemini_api_key.strip()},
+                )
+            if r.status_code == 200:
+                models = [
+                    m.get("name", "").removeprefix("models/")
+                    for m in (r.json().get("models") or [])
+                    if isinstance(m, dict)
+                ]
+                flash_models = [m for m in models if "flash" in m.lower()][:12]
+                catalog["gemini"] = {
+                    "http_status": 200,
+                    "configured_model": settings.ai_model_gemini,
+                    "configured_model_listed": settings.ai_model_gemini in models,
+                    "available_flash_models": flash_models,
+                }
+            else:
+                catalog["gemini"] = {
+                    "http_status": r.status_code,
+                    "detail": sanitize_provider_error(r.text),
+                }
+        except httpx.HTTPError as exc:
+            catalog["gemini"] = {"error": type(exc).__name__}
+    else:
+        catalog["gemini"] = {"status": "skipped_unconfigured"}
+
+    if settings.xai_api_key:
+        try:
+            with httpx.Client(timeout=10.0) as client:
+                r = client.get(
+                    f"{settings.xai_base_url.rstrip('/')}/language-models",
+                    headers={"Authorization": f"Bearer {settings.xai_api_key.strip()}"},
+                )
+            if r.status_code == 200:
+                items = r.json().get("models") or []
+                vision_models = [
+                    {
+                        "id": m.get("id"),
+                        "input_modalities": m.get("input_modalities"),
+                    }
+                    for m in items
+                    if isinstance(m, dict) and "image" in (m.get("input_modalities") or [])
+                ][:12]
+                configured_entry = next(
+                    (
+                        m
+                        for m in items
+                        if isinstance(m, dict) and m.get("id") == settings.ai_model_grok
+                    ),
+                    None,
+                )
+                catalog["grok"] = {
+                    "http_status": 200,
+                    "configured_model": settings.ai_model_grok,
+                    "configured_model_listed": configured_entry is not None,
+                    "configured_input_modalities": (
+                        configured_entry.get("input_modalities") if configured_entry else None
+                    ),
+                    "available_vision_models": vision_models,
+                }
+            else:
+                catalog["grok"] = {
+                    "http_status": r.status_code,
+                    "detail": sanitize_provider_error(r.text),
+                }
+        except httpx.HTTPError as exc:
+            catalog["grok"] = {"error": type(exc).__name__}
+    else:
+        catalog["grok"] = {"status": "skipped_unconfigured"}
+
+    return catalog
+
+
 def main() -> None:
     settings = get_settings()
     detail_bytes, overview_bytes = _build_synthetic_leaf_pair()
@@ -118,7 +201,10 @@ def main() -> None:
             "ai_grok_timeout_seconds": settings.ai_grok_timeout_seconds,
             "ai_orchestrator_timeout_seconds": settings.ai_orchestrator_timeout_seconds,
             "ai_max_retries": settings.ai_max_retries,
+            "ai_max_output_tokens": settings.ai_max_output_tokens,
+            "ai_gemini_thinking_level": settings.ai_gemini_thinking_level,
         },
+        "model_catalogs": _probe_model_catalogs(settings),
         "gemini_independent": _run_provider_probe("gemini", gemini, req),
         "grok_independent": _run_provider_probe("grok", grok, req),
     }

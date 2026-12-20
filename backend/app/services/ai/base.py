@@ -7,7 +7,7 @@ from io import BytesIO
 from typing import Literal, Protocol
 
 import httpx
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
 
 from app.services.ai.errors import AIProviderError
@@ -76,18 +76,20 @@ def prepare_ai_vision_image(
         return image_bytes, mime_type
     try:
         with Image.open(BytesIO(image_bytes)) as img:
-            width, height = img.size
+            oriented = ImageOps.exif_transpose(img)
+            width, height = oriented.size
             if (
                 max(width, height) <= max_dimension_px
                 and mime_type == "image/jpeg"
                 and len(image_bytes) <= 220_000
+                and oriented is img
             ):
                 return image_bytes, mime_type
-            rgb = img.convert("RGB")
+            rgb = oriented.convert("RGB")
             if max(rgb.width, rgb.height) > max_dimension_px:
                 rgb.thumbnail((max_dimension_px, max_dimension_px), Image.Resampling.LANCZOS)
             out = BytesIO()
-            rgb.save(out, format="JPEG", quality=82, optimize=True)
+            rgb.save(out, format="JPEG", quality=84, optimize=True)
             return out.getvalue(), "image/jpeg"
     except (UnidentifiedImageError, OSError, ValueError):
         return image_bytes, mime_type
