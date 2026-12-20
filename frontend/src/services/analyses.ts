@@ -8,7 +8,7 @@ import type {
 } from "@/types/analysis";
 
 const DEFAULT_READ_TIMEOUT_MS = 20_000;
-const UPLOAD_ANALYSIS_TIMEOUT_MS = 110_000;
+const UPLOAD_ANALYSIS_TIMEOUT_MS = 135_000;
 
 let inFlightRefresh: Promise<void> | null = null;
 
