@@ -1,19 +1,32 @@
-import { LandingNavbar } from "@/features/landing/LandingNavbar";
-import { HeroSection } from "@/features/landing/HeroSection";
-import { OverviewAndSteps } from "@/features/landing/OverviewAndSteps";
+import { JsonLd } from "@/components/JsonLd";
 import { FeaturesAndDemo } from "@/features/landing/FeaturesAndDemo";
+import { HeroSection } from "@/features/landing/HeroSection";
+import { LandingNavbar } from "@/features/landing/LandingNavbar";
+import { OverviewAndSteps } from "@/features/landing/OverviewAndSteps";
 import { ScientificTransparencyAndFooter } from "@/features/landing/ScientificTransparencyAndFooter";
+import {
+  buildOrganizationJsonLd,
+  buildSoftwareApplicationJsonLd,
+  buildWebSiteJsonLd,
+} from "@/lib/seo";
 
 export default function HomePage() {
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="min-h-screen bg-canvas text-graphite-900">
+      <JsonLd
+        data={[
+          buildOrganizationJsonLd(),
+          buildWebSiteJsonLd(),
+          buildSoftwareApplicationJsonLd(),
+        ]}
+      />
       <LandingNavbar />
-      <main className="flex-1">
+      <main>
         <HeroSection />
         <OverviewAndSteps />
         <FeaturesAndDemo />
-        <ScientificTransparencyAndFooter />
       </main>
+      <ScientificTransparencyAndFooter />
     </div>
   );
 }

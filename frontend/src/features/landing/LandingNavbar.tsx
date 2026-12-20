@@ -2,15 +2,16 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
-import { Menu, X, ArrowRight } from "lucide-react";
+import { ArrowRight, Menu, X } from "lucide-react";
 import { BrandMark } from "@/components/BrandMark";
 import { fetchCurrentUser } from "@/services/auth";
 
 const NAV_LINKS = [
-  { label: "Início", href: "#inicio" },
-  { label: "Como funciona", href: "#como-funciona" },
-  { label: "Funcionalidades", href: "#funcionalidades" },
-  { label: "Sobre o projeto", href: "#sobre" },
+  { label: "Início", href: "/#inicio" },
+  { label: "Funcionalidades", href: "/#funcionalidades" },
+  { label: "Como funciona", href: "/#como-funciona" },
+  { label: "Metodologia", href: "/metodologia" },
+  { label: "Blog", href: "/blog" },
 ];
 
 export function LandingNavbar() {
@@ -19,7 +20,7 @@ export function LandingNavbar() {
 
   useEffect(() => {
     let active = true;
-    fetchCurrentUser()
+    void fetchCurrentUser()
       .then(() => {
         if (active) setIsAuthenticated(true);
       })
@@ -32,54 +33,52 @@ export function LandingNavbar() {
   }, []);
 
   return (
-    <header className="sticky top-0 z-40 border-b border-graphite-200/80 bg-white/95 backdrop-blur">
-      <div className="mx-auto flex max-w-6xl items-center justify-between px-6 py-4">
-        <Link href="/" className="flex items-center gap-3">
+    <header className="sticky top-0 z-40 border-b border-graphite-200/80 bg-canvas/90 backdrop-blur-md">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-4 px-4 py-3.5 sm:px-6 lg:px-8">
+        <Link href="/" className="flex items-center gap-2.5">
           <BrandMark className="h-9 w-9 shrink-0" />
           <div>
-            <span className="block text-base font-semibold tracking-tight text-forest-950">
+            <span className="block font-display text-lg font-semibold leading-none tracking-tight text-forest-950">
               FolhaLab
             </span>
-            <span className="block text-[11px] font-medium text-graphite-500">
-              Entenda sua planta. Cuide melhor.
+            <span className="mt-0.5 block text-[11px] font-medium text-graphite-500">
+              Inteligência Botânica
             </span>
           </div>
         </Link>
 
-        <nav aria-label="Navegação principal" className="hidden items-center gap-7 md:flex">
+        <nav
+          aria-label="Navegação principal"
+          className="hidden items-center gap-1 rounded-full border border-graphite-200/90 bg-white/90 px-2 py-1.5 shadow-[0_1px_2px_rgba(13,53,40,0.04)] md:flex"
+        >
           {NAV_LINKS.map((item) => (
-            <a
+            <Link
               key={item.href}
               href={item.href}
-              className="text-sm font-medium text-graphite-700 transition-colors hover:text-forest-800"
+              className="rounded-full px-3.5 py-1.5 text-xs font-medium text-graphite-700 transition hover:bg-leaf-100/70 hover:text-forest-950 lg:text-sm"
             >
               {item.label}
-            </a>
+            </Link>
           ))}
         </nav>
 
-        <div className="hidden items-center gap-3 md:flex">
+        <div className="hidden items-center gap-2.5 md:flex">
           {isAuthenticated ? (
-            <Link
-              href="/dashboard"
-              className="inline-flex items-center gap-2 rounded-full bg-forest-800 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-forest-900"
-            >
-              Abrir workspace
+            <Link href="/dashboard" className="folha-btn-primary text-xs lg:text-sm">
+              Ir para o painel
               <ArrowRight className="h-4 w-4" aria-hidden="true" />
             </Link>
           ) : (
             <>
               <Link
                 href="/login"
-                className="rounded-full px-4 py-2 text-sm font-medium text-graphite-700 transition hover:bg-graphite-50 hover:text-forest-900"
+                className="rounded-full px-4 py-2 text-xs font-medium text-graphite-700 transition hover:bg-white hover:text-forest-950 lg:text-sm"
               >
                 Entrar
               </Link>
-              <Link
-                href="/cadastro"
-                className="inline-flex items-center gap-2 rounded-full bg-forest-800 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-forest-900"
-              >
+              <Link href="/cadastro" className="folha-btn-primary text-xs lg:text-sm">
                 Começar gratuitamente
+                <ArrowRight className="h-4 w-4" aria-hidden="true" />
               </Link>
             </>
           )}
@@ -90,54 +89,55 @@ export function LandingNavbar() {
           aria-label={mobileOpen ? "Fechar menu" : "Abrir menu"}
           aria-expanded={mobileOpen}
           onClick={() => setMobileOpen((prev) => !prev)}
-          className="inline-flex items-center justify-center rounded-xl border border-graphite-200 p-2 text-graphite-700 md:hidden"
+          className="inline-flex items-center justify-center rounded-full border border-graphite-200 bg-white p-2 text-forest-950 md:hidden"
         >
           {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
         </button>
       </div>
 
       {mobileOpen && (
-        <div className="border-t border-graphite-200 bg-white px-6 py-4 md:hidden">
-          <nav aria-label="Menu mobile" className="flex flex-col gap-3">
+        <div className="border-t border-graphite-200 bg-white px-4 py-4 md:hidden">
+          <nav aria-label="Navegação mobile" className="flex flex-col gap-1">
             {NAV_LINKS.map((item) => (
-              <a
+              <Link
                 key={item.href}
                 href={item.href}
                 onClick={() => setMobileOpen(false)}
-                className="rounded-lg px-2 py-1.5 text-sm font-medium text-graphite-700 hover:bg-graphite-50 hover:text-forest-900"
+                className="rounded-xl px-3.5 py-2.5 text-sm font-medium text-graphite-800 hover:bg-leaf-100/60 hover:text-forest-950"
               >
                 {item.label}
-              </a>
+              </Link>
             ))}
-            <div className="mt-2 flex flex-col gap-2 border-t border-graphite-200 pt-3">
-              {isAuthenticated ? (
-                <Link
-                  href="/dashboard"
-                  onClick={() => setMobileOpen(false)}
-                  className="rounded-full bg-forest-800 px-4 py-2.5 text-center text-sm font-medium text-white"
-                >
-                  Abrir workspace
-                </Link>
-              ) : (
-                <>
-                  <Link
-                    href="/login"
-                    onClick={() => setMobileOpen(false)}
-                    className="rounded-full border border-graphite-200 px-4 py-2.5 text-center text-sm font-medium text-graphite-800"
-                  >
-                    Entrar
-                  </Link>
-                  <Link
-                    href="/cadastro"
-                    onClick={() => setMobileOpen(false)}
-                    className="rounded-full bg-forest-800 px-4 py-2.5 text-center text-sm font-medium text-white"
-                  >
-                    Começar gratuitamente
-                  </Link>
-                </>
-              )}
-            </div>
           </nav>
+
+          <div className="mt-4 flex flex-col gap-2 border-t border-graphite-200 pt-4">
+            {isAuthenticated ? (
+              <Link
+                href="/dashboard"
+                onClick={() => setMobileOpen(false)}
+                className="folha-btn-primary w-full"
+              >
+                Ir para o painel
+              </Link>
+            ) : (
+              <>
+                <Link
+                  href="/login"
+                  onClick={() => setMobileOpen(false)}
+                  className="folha-btn-secondary w-full"
+                >
+                  Entrar
+                </Link>
+                <Link
+                  href="/cadastro"
+                  onClick={() => setMobileOpen(false)}
+                  className="folha-btn-primary w-full"
+                >
+                  Começar gratuitamente
+                </Link>
+              </>
+            )}
+          </div>
         </div>
       )}
     </header>

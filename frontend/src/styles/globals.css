@@ -3,18 +3,20 @@
 @tailwind utilities;
 
 :root {
-  --folha-forest-950: #0d2419;
-  --folha-forest-900: #143324;
-  --folha-forest-800: #1b4332;
-  --folha-forest-700: #2d6a4f;
-  --folha-leaf-600: #40916c;
-  --folha-leaf-500: #52b788;
-  --folha-sage-100: #e9f3ed;
-  --folha-canvas: #f8faf8;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-display: "Fraunces", Georgia, "Times New Roman", serif;
+  --folha-forest-950: #0d3528;
+  --folha-forest-900: #124835;
+  --folha-forest-800: #176b45;
+  --folha-forest-700: #1f7d52;
+  --folha-leaf-600: #2f855a;
+  --folha-leaf-500: #78a987;
+  --folha-sage-100: #e8f2e9;
+  --folha-canvas: #f7f9f6;
   --folha-surface: #ffffff;
-  --folha-graphite-900: #1f2421;
-  --folha-graphite-600: #525d56;
-  --folha-border: #dce4de;
+  --folha-graphite-900: #17251d;
+  --folha-graphite-600: #68766c;
+  --folha-border: #e4eae3;
 }
 
 @layer base {
@@ -26,5 +28,27 @@
     background-color: var(--folha-canvas);
     color: var(--folha-graphite-900);
     @apply antialiased;
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    @apply outline-none ring-2 ring-forest-800 ring-offset-2 ring-offset-white;
+  }
+}
+
+@layer components {
+  .folha-card {
+    @apply rounded-2xl border border-graphite-200 bg-white shadow-[0_1px_2px_rgba(13,53,40,0.04)];
+  }
+
+  .folha-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-full bg-forest-800 px-5 py-2.5 text-sm font-medium text-white transition hover:bg-forest-900 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .folha-btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-full border border-graphite-200 bg-white px-5 py-2.5 text-sm font-medium text-forest-950 transition hover:border-forest-800/40 hover:bg-leaf-100/50 disabled:cursor-not-allowed disabled:opacity-50;
   }
 }

@@ -383,35 +383,64 @@ export function AnalysisResultView({ analysis }: AnalysisResultViewProps) {
           </div>
 
           <div className="rounded-xl border border-graphite-200 bg-graphite-50/50 p-4">
-            <p className="text-xs font-semibold uppercase tracking-wide text-forest-900">
-              1. Candidatos taxonômicos alternativos
-            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold uppercase tracking-wide text-forest-900">
+                1. Candidatos taxonômicos alternativos
+              </p>
+              <span className="text-[10px] font-medium text-graphite-500">
+                Score visual bruto Pl@ntNet
+              </span>
+            </div>
             {analysis.alternatives.length === 0 ? (
               <p className="mt-2 text-xs text-graphite-500">
                 Nenhuma espécie alternativa adicional foi retornada nesta consulta.
               </p>
             ) : (
-              <ul className="mt-2.5 divide-y divide-graphite-200/70 text-xs">
-                {analysis.alternatives.map((alt) => (
-                  <li
-                    key={`${alt.scientific_name}-${alt.confidence_score}`}
-                    className="flex items-center justify-between gap-3 py-2 first:pt-0 last:pb-0"
-                  >
-                    <div className="min-w-0">
-                      <span className="block truncate font-medium italic text-forest-950">
-                        {alt.scientific_name}
-                      </span>
-                      <span className="text-[11px] text-graphite-500">
-                        {[alt.common_name, alt.family].filter(Boolean).join(" · ") ||
-                          "Candidata visual"}
-                      </span>
-                    </div>
-                    <span className="shrink-0 font-semibold text-graphite-700">
-                      {Math.round(alt.confidence_score * 100)}%
-                    </span>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <p className="mt-1 text-[11px] text-graphite-500">
+                  Comparação relativa do score visual retornado pelo provedor (não representa
+                  probabilidade calibrada).
+                </p>
+                <ul className="mt-3 space-y-2.5 text-xs">
+                  {analysis.alternatives.map((alt) => {
+                    const scorePct = Math.max(0, Math.min(100, Math.round(alt.confidence_score * 100)));
+                    return (
+                      <li
+                        key={`${alt.scientific_name}-${alt.confidence_score}`}
+                        className="space-y-1 rounded-lg border border-graphite-200/70 bg-white px-3 py-2"
+                      >
+                        <div className="flex items-center justify-between gap-3">
+                          <div className="min-w-0">
+                            <span className="block truncate font-medium italic text-forest-950">
+                              {alt.scientific_name}
+                            </span>
+                            <span className="text-[11px] text-graphite-500">
+                              {[alt.common_name, alt.family].filter(Boolean).join(" · ") ||
+                                "Candidata visual"}
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-semibold text-forest-900">
+                            {scorePct}%
+                          </span>
+                        </div>
+                        <div
+                          className="h-1.5 w-full overflow-hidden rounded-full bg-leaf-100"
+                          role="progressbar"
+                          aria-valuenow={scorePct}
+                          aria-valuemin={0}
+                          aria-valuemax={100}
+                          aria-label={`Score visual bruto de ${alt.scientific_name}: ${scorePct}%`}
+                        >
+                          <div
+                            className="h-full rounded-full bg-forest-800/80"
+                            style={{ width: `${Math.max(4, scorePct)}%` }}
+                          />
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </>
             )}
           </div>
         </div>
